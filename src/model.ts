@@ -203,6 +203,7 @@ function parseInlines(xml: string, from: number, to: number, track?: TrackChange
   const out: Inline[] = [];
   // Complex-field state (spans sibling runs): begin → instrText → separate → RESULT runs → end.
   let fldInstr: string | null = null;   // accumulated instruction while inside a field, else null
+  let fldStart = 0;                     // where the field's own inlines begin in `out`
   let fldInResult = false;              // true between `separate` and `end` (the displayed value)
   for (const el of childElements(xml, from, to)) {
     const ln = localName(el.name);
@@ -211,9 +212,16 @@ function parseInlines(xml: string, from: number, to: number, track?: TrackChange
       const fc = findElement(runXml, "w:fldChar");
       if (fc) {
         const t = getAttr(fc.openTag, "w:fldCharType");
-        if (t === "begin") { fldInstr = ""; fldInResult = false; }
+        if (t === "begin") { fldInstr = ""; fldInResult = false; fldStart = out.length; }
         else if (t === "separate") fldInResult = true;
-        else if (t === "end") { fldInstr = null; fldInResult = false; }
+        else if (t === "end") {
+          // A file that was never opened in Word has no cached value (the `docx` library writes none).
+          // Word works the number out, so stand in a run that the paginated view can fill.
+          const kind = fieldKind(fldInstr ?? "");
+          const hasResult = out.slice(fldStart).some((r) => r.type === "run" && r.field);
+          if (kind && !hasResult) out.push({ type: "run", rPr: runPropsOf(xml, el), text: "1", field: kind, ...(track ? { track } : {}) });
+          fldInstr = null; fldInResult = false;
+        }
         continue; // field-control run has no rendered text
       }
       const instr = findElement(runXml, "w:instrText");
@@ -248,9 +256,13 @@ function parseInlines(xml: string, from: number, to: number, track?: TrackChange
   return out;
 }
 
+function runPropsOf(xml: string, el: ElementSpan): RunProps {
+  const rPr = findElement(xml, "w:rPr", { from: el.innerStart, to: el.innerEnd });
+  return rPr ? parseRunProps(inner(xml, rPr)) : {};
+}
+
 function parseRunInto(xml: string, el: ElementSpan, out: Inline[], track?: TrackChange): void {
-  const rPrEl = findElement(xml, "w:rPr", { from: el.innerStart, to: el.innerEnd });
-  const rPr = rPrEl ? parseRunProps(inner(xml, rPrEl)) : {};
+  const rPr = runPropsOf(xml, el);
   let buf = "";
   const flush = (): void => {
     if (buf) {
