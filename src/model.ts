@@ -93,6 +93,9 @@ export interface BorderSide { val: string; sz: number; color: string }
 // only to table-level borders (the rules BETWEEN cells).
 export interface Borders { top?: BorderSide; left?: BorderSide; bottom?: BorderSide; right?: BorderSide; insideH?: BorderSide; insideV?: BorderSide }
 
+/** Cell margins in twips. A side the file does not give is absent. */
+export type CellMargins = Partial<Record<"top" | "right" | "bottom" | "left", number>>;
+
 export interface TableCellProps {
   gridSpan?: number;
   vMerge?: "restart" | "continue";
@@ -100,6 +103,7 @@ export interface TableCellProps {
   borders?: Borders;     // w:tcBorders — per-side overrides of the table border
   shd?: string;          // w:shd w:fill — cell background as hex RRGGBB (no "#"); "auto"/none → undefined
   vAlign?: "top" | "center" | "bottom";  // w:vAlign — vertical content alignment
+  margins?: CellMargins;  // w:tcMar — space between the cell's edge and its text
 }
 
 export interface TableCell {
@@ -120,6 +124,7 @@ export interface Table {
   grid: number[];
   rows: TableRow[];
   borders?: Borders;     // w:tblBorders — table-level edges + insideH/insideV rules (inline)
+  cellMargins?: CellMargins;  // w:tblCellMar — default margins of every cell
   styleId?: string;      // w:tblStyle — borders may come from this style (e.g. "TableGrid")
   source: SourceSpan;
 }
@@ -329,6 +334,20 @@ function parseBorders(xml: string, prEl: ElementSpan, container: "w:tblBorders" 
   return Object.keys(b).length ? b : undefined;
 }
 
+/** Parse w:tcMar / w:tblCellMar. Word counts only widths in twips (dxa) here. */
+function parseCellMargins(xml: string, prEl: ElementSpan, container: "w:tcMar" | "w:tblCellMar"): CellMargins | undefined {
+  const c = findElement(xml, container, { from: prEl.innerStart, to: prEl.innerEnd });
+  if (!c) return undefined;
+  const margins: CellMargins = {};
+  for (const el of childElements(xml, c.innerStart, c.innerEnd)) {
+    const name = localName(el.name);
+    const side = name === "start" ? "left" : name === "end" ? "right" : name;
+    if (side !== "top" && side !== "right" && side !== "bottom" && side !== "left") continue;
+    if ((getAttr(el.openTag, "w:type") ?? "dxa") === "dxa") margins[side] = Math.max(0, parseMeasure(getAttr(el.openTag, "w:w"), 0));
+  }
+  return Object.keys(margins).length ? margins : undefined;
+}
+
 function parseTable(xml: string, el: ElementSpan): Table {
   const grid: number[] = [];
   const gridEl = findElement(xml, "w:tblGrid", { from: el.innerStart, to: el.innerEnd });
@@ -341,9 +360,11 @@ function parseTable(xml: string, el: ElementSpan): Table {
   // (which also sit under this w:tbl) can't be mistaken for the table's.
   let borders: Borders | undefined;
   let styleId: string | undefined;
+  let cellMargins: CellMargins | undefined;
   const tblPr = findElement(xml, "w:tblPr", { from: el.innerStart, to: el.innerEnd });
   if (tblPr) {
     borders = parseBorders(xml, tblPr, "w:tblBorders");
+    cellMargins = parseCellMargins(xml, tblPr, "w:tblCellMar");
     const ts = findElement(xml, "w:tblStyle", { from: tblPr.innerStart, to: tblPr.innerEnd });
     if (ts) styleId = getAttr(ts.openTag, "w:val") ?? undefined;
   }
@@ -351,7 +372,7 @@ function parseTable(xml: string, el: ElementSpan): Table {
   for (const tr of childElements(xml, el.innerStart, el.innerEnd)) {
     if (localName(tr.name) === "tr") rows.push(parseRow(xml, tr));
   }
-  return { type: "table", grid, rows, borders, styleId, source: { start: el.outerStart, end: el.outerEnd } };
+  return { type: "table", grid, rows, borders, styleId, cellMargins, source: { start: el.outerStart, end: el.outerEnd } };
 }
 
 function parseRow(xml: string, el: ElementSpan): TableRow {
@@ -375,6 +396,7 @@ function parseCell(xml: string, el: ElementSpan): TableCell {
     const tcW = findElement(xml, "w:tcW", { from: tcPr.innerStart, to: tcPr.innerEnd });
     if (tcW) props.width = { value: parseMeasure(getAttr(tcW.openTag, "w:w")), type: getAttr(tcW.openTag, "w:type") ?? "dxa" };
     props.borders = parseBorders(xml, tcPr, "w:tcBorders");
+    props.margins = parseCellMargins(xml, tcPr, "w:tcMar");
     const shd = findElement(xml, "w:shd", { from: tcPr.innerStart, to: tcPr.innerEnd });
     if (shd) {
       const fill = getAttr(shd.openTag, "w:fill");

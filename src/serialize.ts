@@ -48,6 +48,7 @@ export function emitParagraphProps(p: ParagraphProps): string {
   if (p.styleId !== undefined) parts.push(`<w:pStyle w:val="${escapeXmlAttr(p.styleId)}"/>`);
   if (p.keepNext) parts.push(`<w:keepNext/>`);
   if (p.keepLines) parts.push(`<w:keepLines/>`);
+  if (p.pageBreakBefore) parts.push(`<w:pageBreakBefore/>`);
   if (p.numbering) parts.push(`<w:numPr><w:ilvl w:val="${p.numbering.level}"/><w:numId w:val="${p.numbering.numId}"/></w:numPr>`);
   if (p.shading !== undefined) parts.push(`<w:shd w:val="clear" w:color="auto" w:fill="${escapeXmlAttr(p.shading)}"/>`);
   if (p.spacing) {

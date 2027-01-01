@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { borderCss, cellBorderStyle } from "../src/tableCss";
-import type { Borders } from "../src/model";
+import { borderCss, cellBorderStyle, cellPadding } from "../src/tableCss";
+import { parseDocument, type Borders, type Table } from "../src/model";
 
 // Shared by the print/preview renderer AND the interactive editor — the regression that made the
 // editor canvas draw a heavy grid on borderless tables was a private, drifted copy of this logic.
@@ -53,4 +53,21 @@ describe("cellBorderStyle", () => {
     const s = cellBorderStyle(tb, cbd, { firstRow: true, lastRow: false, firstCol: false, lastCol: false });
     expect(s.borderTop).toBeUndefined();
   });
+});
+
+describe("cell margins", () => {
+  const doc = (tblPr: string, tcPr: string) => parseDocument(
+    `<w:document><w:body><w:tbl><w:tblPr>${tblPr}</w:tblPr><w:tblGrid><w:gridCol w:w="100"/></w:tblGrid><w:tr><w:tc><w:tcPr>${tcPr}</w:tcPr><w:p/></w:tc></w:tr></w:tbl></w:body></w:document>`,
+  ).body[0] as Table;
+  const padding = (t: Table) => cellPadding(t.cellMargins, t.rows[0].cells[0].props.margins);
+
+  it("uses the cell's w:tcMar, then the table's w:tblCellMar, then the default, side by side", () => {
+    const t = doc(
+      `<w:tblCellMar><w:top w:w="30" w:type="dxa"/><w:start w:w="150" w:type="dxa"/></w:tblCellMar>`,
+      `<w:tcMar><w:top w:w="90" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/></w:tcMar>`,
+    );
+    expect(padding(t)).toBe("6px 5px 0px 10px");
+  });
+
+  it("keeps the default when the file gives no margins", () => expect(padding(doc("", ""))).toBe("2px 5px 2px 5px"));
 });

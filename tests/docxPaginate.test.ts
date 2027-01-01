@@ -20,6 +20,13 @@ describe("paginate: packPages", () => {
 });
 
 describe("paginate: computePageBreaks (line-level)", () => {
+  it("starts a new page where w:pageBreakBefore asks for one, even with room left", () => {
+    expect(computePageBreaks([20, 40, 60, 80], 100, 100, [], [40])).toEqual([0, 40]);
+    // the pages before and after it still break by height
+    expect(computePageBreaks([20, 40, 60, 80, 100, 120], 50, 50, [], [60])).toEqual([0, 40, 60, 100]);
+    expect(computePageBreaks([20, 40], 100, 100, [], [0])).toEqual([0]); // the first page is already new
+  });
+
   it("breaks on line boundaries so lines are never cut", () => {
     expect(computePageBreaks([20, 40, 60, 80, 100], 50)).toEqual([0, 40, 80]);
   });

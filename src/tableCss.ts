@@ -3,7 +3,8 @@
 // — previously each path had its own copy (the editor drew a hardcoded 1px grid on every cell),
 // which is exactly how the editor canvas drifted away from the faithful preview.
 import type { CSSProperties } from "react";
-import type { BorderSide, Borders } from "./model";
+import type { BorderSide, Borders, CellMargins } from "./model";
+import { twipsToPx } from "./units";
 
 /** One OOXML border edge → a CSS border value, or undefined for "no edge". val "none"/"nil" (or an
  *  absent side) means Word draws nothing — a borderless table must show NO rule (drawing a 1px rule on
@@ -29,4 +30,13 @@ export function cellBorderStyle(
     borderLeft: borderCss(cbd?.left ?? (pos.firstCol ? tb?.left : tb?.insideV)),
     borderRight: borderCss(cbd?.right ?? (pos.lastCol ? tb?.right : tb?.insideV)),
   };
+}
+
+/** A cell's padding: its own w:tcMar, else the table's w:tblCellMar, else our default for that side. */
+export function cellPadding(table: CellMargins | undefined, cell: CellMargins | undefined): string {
+  const side = (name: keyof CellMargins, fallback: number): string => {
+    const twips = cell?.[name] ?? table?.[name];
+    return `${twips === undefined ? fallback : twipsToPx(twips)}px`;
+  };
+  return [side("top", 2), side("right", 5), side("bottom", 2), side("left", 5)].join(" ");
 }
