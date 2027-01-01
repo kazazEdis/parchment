@@ -24,6 +24,8 @@ export function computePageBreaks(
   // — UNLESS the row is taller than a page or already straddles the page start (then splitting is the
   // only way to make progress). Mirrors Word's default "keep row together where possible".
   atomicRanges: [number, number][] = [],
+  // Flow-Y offsets where a new page MUST begin (w:pageBreakBefore), however much room is left.
+  forcedBreaks: number[] = [],
 ): number[] {
   if (lineBottoms.length === 0 || contentHeight <= 0) return [0];
   const ranges = [...atomicRanges].sort((a, b) => a[0] - b[0]);
@@ -47,6 +49,13 @@ export function computePageBreaks(
     // vertical space the body must clear). Every later page uses the full content height.
     const pageHeight = breaks.length === 1 ? Math.max(1, firstContentHeight) : contentHeight;
     const limit = start + pageHeight;
+    const forced = forcedBreaks.find((y) => y > start);
+    if (forced !== undefined && lineBottoms.every((b, k) => k < i || b > forced || b <= limit)) {
+      breaks.push(forced);
+      start = forced;
+      while (i < lineBottoms.length && lineBottoms[i] <= forced) i++;
+      continue;
+    }
     let last = i;
     while (last < lineBottoms.length && lineBottoms[last] <= limit) last++;
     if (last === i) last = i + 1; // oversized line → force one line onto the page

@@ -32,7 +32,7 @@ import { wrapHyperlink } from "./linkEdit";
 import { ommlToMathML } from "./math";
 import { addRelationship } from "./opcParts";
 import { resolveTableGrid } from "./table";
-import { cellBorderStyle } from "./tableCss";
+import { cellBorderStyle, cellPadding } from "./tableCss";
 import type { Table } from "./model";
 import { patchParagraph, patchSpan, patchAll, emitParagraph } from "./serialize";
 import { twipsToPx } from "./units";
@@ -724,7 +724,7 @@ export function DocxEditor({ initialPackage, collabChannel, onAiRewrite, onChang
                 col += rc.colSpan;
                 return (
                   <td key={ci} colSpan={rc.colSpan > 1 ? rc.colSpan : undefined} rowSpan={rc.rowSpan > 1 ? rc.rowSpan : undefined}
-                    style={{ ...borders, background: rc.cell.props.shd ? `#${rc.cell.props.shd}` : undefined, padding: "2px 5px", verticalAlign: rc.cell.props.vAlign === "center" ? "middle" : (rc.cell.props.vAlign ?? "top") }}>
+                    style={{ ...borders, background: rc.cell.props.shd ? `#${rc.cell.props.shd}` : undefined, padding: cellPadding(b.cellMargins, rc.cell.props.margins), verticalAlign: rc.cell.props.vAlign === "center" ? "middle" : (rc.cell.props.vAlign ?? "top") }}>
                     {rc.cell.blocks.map((cb, bi) => renderBlock(cb, bi, cellStyleId))}
                   </td>
                 );

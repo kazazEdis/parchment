@@ -14,7 +14,7 @@ import { parseNumbering, type Numbering } from "./numbering";
 import { effectiveParagraphProps, effectiveRunProps, markerRunProps, assignListNumbers } from "./resolve";
 import { paragraphCss, runCss, trackCss, drawingCss } from "./cssMap";
 import { resolveTableGrid } from "./table";
-import { cellBorderStyle } from "./tableCss";
+import { cellBorderStyle, cellPadding } from "./tableCss";
 import { resolveImageDataUrl, relationshipTarget } from "./images";
 import { ommlToMathML } from "./math";
 import { twipsToPx, emuToPx } from "./units";
@@ -112,7 +112,7 @@ function renderBlock(b: Block, ctx: Ctx, key: number): React.ReactElement {
     const firstRun = b.children.find((n) => n.type === "run");
     const font = effectiveRunProps(ctx.sheet, ctx.numbering, b.pPr, firstRun?.rPr ?? {}, ctx.tableStyleId).fonts?.ascii;
     return (
-      <p key={key} style={{ margin: 0, ...paragraphCss(eff, font), ...(hasAnchoredDrawing(b) ? { position: "relative" } : null) }}>
+      <p key={key} data-page-break={eff.pageBreakBefore ? "1" : undefined} style={{ margin: 0, ...paragraphCss(eff, font), ...(hasAnchoredDrawing(b) ? { position: "relative" } : null) }}>
         {marker !== undefined && <span style={{ ...runCss(markerRunProps(ctx.sheet, ctx.numbering, b.pPr)), marginRight: "0.4em" }}>{marker}</span>}
         {isFloatingOnly(b) ? (
           // Render only the floating drawings (absolute, no line box) + exactly ONE <br> so the
@@ -167,7 +167,7 @@ function renderBlock(b: Block, ctx: Ctx, key: number): React.ReactElement {
               col += rc.colSpan;
               return (
                 <td key={ci} colSpan={rc.colSpan > 1 ? rc.colSpan : undefined} rowSpan={rc.rowSpan > 1 ? rc.rowSpan : undefined}
-                  style={{ ...borders, background: rc.cell.props.shd ? `#${rc.cell.props.shd}` : undefined, padding: "2px 5px", verticalAlign: rc.cell.props.vAlign === "center" ? "middle" : (rc.cell.props.vAlign ?? "top") }}>
+                  style={{ ...borders, background: rc.cell.props.shd ? `#${rc.cell.props.shd}` : undefined, padding: cellPadding(b.cellMargins, rc.cell.props.margins), verticalAlign: rc.cell.props.vAlign === "center" ? "middle" : (rc.cell.props.vAlign ?? "top") }}>
                   {rc.cell.blocks.map((cb, bi) => renderBlock(cb, cellCtx, bi))}
                 </td>
               );
@@ -283,6 +283,8 @@ export function PaginatedDocxView({ pkg, headerOverride, footerOverride }: {
     // land between a "keep with next" section header and its first content row — the whole group moves to
     // the next page together (unless taller than a page, then computePageBreaks allows the split).
     const rowRanges = fuseKeepNextRows(rows);
+    // Only paragraphs of the body itself: one inside a table is not followed.
+    const forced = [...root.querySelectorAll(":scope > [data-page-break]")].map((el) => Math.round((el.getBoundingClientRect().top - top) / scale));
     // How far the first-page header pokes below the normal top margin. The logo band usually fits the
     // top-margin slack, so the page-1 body is only NUDGED down by this (into the same slack) — page 1
     // keeps its full content height, matching Word (which doesn't drop a row to show the letterhead).
@@ -306,7 +308,7 @@ export function PaginatedDocxView({ pkg, headerOverride, footerOverride }: {
     // overflow when there is one (it shows the first header, not the default), else the default's.
     const body = geo.contentHeight - defaultExtra;
     const firstBody = geo.contentHeight - (usesFirstHeader ? firstExtra : defaultExtra);
-    setLayout({ breaks: computePageBreaks(sorted, body, firstBody, rowRanges), total: root.scrollHeight, firstExtra, defaultExtra });
+    setLayout({ breaks: computePageBreaks(sorted, body, firstBody, rowRanges, forced), total: root.scrollHeight, firstExtra, defaultExtra });
   }, [blockNodes, headerNodesDefault, headerNodesFirst, usesFirstHeader, geo.contentWidth, geo.contentHeight, geo.headerTop, geo.padTop, geo.padBottom, fontsReady]);
 
   return (

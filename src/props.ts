@@ -64,6 +64,8 @@ export interface ParagraphProps {
   outlineLevel?: number;
   keepNext?: boolean;
   keepLines?: boolean;
+  /** Start the paragraph on a new page (w:pageBreakBefore). */
+  pageBreakBefore?: boolean;
   /** Background shading fill hex. */
   shading?: string;
   /** Run properties of the paragraph mark itself (w:pPr/w:rPr) — affects empty-paragraph height. */
@@ -186,6 +188,7 @@ export function parseParagraphProps(inner: string): ParagraphProps {
 
   const keepNext = toggle(inner, "w:keepNext"); if (keepNext !== undefined) p.keepNext = keepNext;
   const keepLines = toggle(inner, "w:keepLines"); if (keepLines !== undefined) p.keepLines = keepLines;
+  const pageBreakBefore = toggle(inner, "w:pageBreakBefore"); if (pageBreakBefore !== undefined) p.pageBreakBefore = pageBreakBefore;
 
   const shd = findElement(inner, "w:shd");
   if (shd) { const fill = getAttr(shd.openTag, "w:fill"); if (fill) p.shading = fill; }

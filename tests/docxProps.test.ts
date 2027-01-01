@@ -5,6 +5,7 @@ import {
   mergeRunProps,
   mergeParagraphProps,
 } from "../src/props";
+import { emitParagraphProps } from "../src/serialize";
 
 describe("props: run properties", () => {
   it("parses common rPr toggles, size, color, underline, fonts", () => {
@@ -65,3 +66,12 @@ describe("props: cascade merge (override wins, nested shallow-merge)", () => {
   });
 });
 
+
+describe("props: pageBreakBefore", () => {
+  it("is read, and written back in the order Word requires", () => {
+    const pPr = parseParagraphProps(`<w:keepNext/><w:pageBreakBefore/><w:jc w:val="left"/>`);
+    expect(pPr.pageBreakBefore).toBe(true);
+    expect(emitParagraphProps(pPr)).toBe(`<w:pPr><w:keepNext/><w:pageBreakBefore/><w:jc w:val="left"/></w:pPr>`);
+    expect(parseParagraphProps(`<w:pageBreakBefore w:val="0"/>`).pageBreakBefore).toBe(false);
+  });
+});
