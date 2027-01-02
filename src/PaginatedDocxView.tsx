@@ -15,7 +15,7 @@ import { effectiveParagraphProps, effectiveRunProps, markerRunProps, assignListN
 import { paragraphCss, runCss, trackCss, drawingCss } from "./cssMap";
 import { resolveTableGrid } from "./table";
 import { cellBorderStyle, cellPadding } from "./tableCss";
-import { resolveImageDataUrl, relationshipTarget } from "./images";
+import { linkHref, resolveImageDataUrl } from "./images";
 import { ommlToMathML } from "./math";
 import { twipsToPx, emuToPx } from "./units";
 import { computePageBreaks, fuseKeepNextRows } from "./paginate";
@@ -40,7 +40,7 @@ function Inline({ node, paraPPr, ctx, isLast }: { node: Inline; paraPPr: Paragra
     return <span style={{ whiteSpace: "pre-wrap", ...css, ...(node.track ? trackCss(node.track.type) : {}) }}>{renderText(text, isLast)}</span>;
   }
   if (node.type === "hyperlink") {
-    const href = node.rId ? relationshipTarget(ctx.pkg, node.rId, ctx.relsPart) : node.anchor ? `#${node.anchor}` : undefined;
+    const href = linkHref(ctx.pkg, node, ctx.relsPart);
     return <a href={href} style={{ color: "#0563C1", textDecoration: "underline" }}>{node.children.map((c, i) => <Inline key={i} node={c} paraPPr={paraPPr} ctx={ctx} />)}</a>;
   }
   if (node.type === "footnoteRef") return <sup style={{ color: "#1C5742", fontSize: "0.7em" }}>{node.id}</sup>;

@@ -5,8 +5,11 @@ import { describe, expect, it } from "vitest";
 import { getPartText } from "../src/opc";
 import { addCommentToParagraph, openDocx } from "../src/doc";
 import { insertImage } from "../src/imageInsert";
+import { linkHref } from "../src/images";
 import { renderText, endsWithPageBreak, isFloatingOnly } from "../src/inlineContent";
 import { parseDocument, type Paragraph } from "../src/model";
+import { addRelationship } from "../src/opcParts";
+import { ommlToMathML } from "../src/math";
 import { parseNumbering } from "../src/numbering";
 import { assignListNumbers } from "../src/resolve";
 import { unescapeXml } from "../src/xml";
@@ -64,6 +67,20 @@ describe("page breaks", () => {
   });
   it("a bookmark beside a floating picture takes no line", () => {
     expect(isFloatingOnly(p(`<w:bookmarkStart w:id="1"/><w:r><w:drawing><wp:anchor/></w:drawing></w:r>`))).toBe(true);
+  });
+});
+
+describe("a document can't bring code into the page", () => {
+  it("in a formula", () => {
+    const html = ommlToMathML(`<m:oMath><m:r><m:t>&lt;img src=x onerror=alert(1)&gt;</m:t></m:r><m:nary><m:naryPr><m:chr m:val="&lt;b&gt;"/></m:naryPr></m:nary></m:oMath>`);
+    expect(html).toContain("&lt;img src=x onerror=alert(1)&gt;");
+    expect(html).not.toMatch(/<(img|b)\b/);
+  });
+  it("in a link", async () => {
+    const { pkg } = await made();
+    const link = (target: string) => linkHref(pkg, { rId: addRelationship(pkg, "word/_rels/document.xml.rels", "hyperlink", target, "External") });
+    expect(link("https://example.com/?a=1&b=2")).toBe("https://example.com/?a=1&b=2");
+    expect(link("javascript:alert(1)")).toBeUndefined();
   });
 });
 

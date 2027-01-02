@@ -2,7 +2,7 @@
 // constructs (runs, fractions, sub/superscripts, radicals, delimiters, n-ary operators); anything
 // unmodelled falls through to its child content so text is never lost. The original OMML is kept
 // verbatim in the model (preserve-and-patch), so this is render-only.
-import { childElements, findElement, findElements, getAttr, unescapeXml, localName } from "./xml";
+import { childElements, escapeXmlText, findElement, findElements, getAttr, unescapeXml, localName } from "./xml";
 
 const MATHML_NS = "http://www.w3.org/1998/Math/MathML";
 
@@ -12,9 +12,10 @@ const runText = (xml: string, from: number, to: number): string =>
 /** Wrap a run's text in mn (number), mo (operator), or mi (identifier). */
 function leaf(text: string): string {
   if (!text) return "";
-  if (/^\d+(\.\d+)?$/.test(text)) return `<mn>${text}</mn>`;
-  if (/^[+\-*/=<>±×÷·,()[\]{}|]+$/.test(text)) return `<mo>${text}</mo>`;
-  return `<mi>${text}</mi>`;
+  const shown = escapeXmlText(text); // it goes into the page as HTML, so a formula must not be able to bring tags
+  if (/^\d+(\.\d+)?$/.test(text)) return `<mn>${shown}</mn>`;
+  if (/^[+\-*/=<>±×÷·,()[\]{}|]+$/.test(text)) return `<mo>${shown}</mo>`;
+  return `<mi>${shown}</mi>`;
 }
 
 const inner = (xml: string, name: string, from: number, to: number): { s: number; e: number } | null => {
@@ -52,7 +53,7 @@ function convertEl(xml: string, el: { name: string; innerStart: number; innerEnd
     }
     case "nary": {
       const op = (() => { const pr = findElement(xml, "m:chr", { from: s, to: e }); return pr ? getAttr(pr.openTag, "m:val") ?? "∑" : "∑"; })();
-      return `<munderover><mo>${op}</mo>${part(xml, s, e, "m:sub")}${part(xml, s, e, "m:sup")}</munderover>${part(xml, s, e, "m:e")}`;
+      return `<munderover><mo>${escapeXmlText(op)}</mo>${part(xml, s, e, "m:sub")}${part(xml, s, e, "m:sup")}</munderover>${part(xml, s, e, "m:e")}`;
     }
     case "e": case "num": case "den": case "sup": case "sub": case "deg": case "oMath":
       return convertChildren(xml, s, e);

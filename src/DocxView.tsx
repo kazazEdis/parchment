@@ -13,7 +13,7 @@ import { parseNumbering, type Numbering } from "./numbering";
 import { effectiveRunProps, effectiveParagraphProps, markerRunProps, assignListNumbers } from "./resolve";
 import { runCss, paragraphCss, drawingCss, trackCss } from "./cssMap";
 import { resolveTableGrid } from "./table";
-import { resolveImageDataUrl, relationshipTarget } from "./images";
+import { linkHref, resolveImageDataUrl } from "./images";
 import { ommlToMathML } from "./math";
 import { twipsToPx } from "./units";
 import type { ParagraphProps } from "./props";
@@ -32,7 +32,7 @@ function InlineView({ node, paraPPr, ctx }: { node: Inline; paraPPr: ParagraphPr
     return <span style={{ whiteSpace: "pre-wrap", ...css, ...(node.track ? trackCss(node.track.type) : {}) }}>{renderText(node.text)}</span>;
   }
   if (node.type === "hyperlink") {
-    const href = node.rId ? relationshipTarget(ctx.pkg, node.rId) : node.anchor ? `#${node.anchor}` : undefined;
+    const href = linkHref(ctx.pkg, node);
     return (
       <a href={href} style={{ color: "#0563C1", textDecoration: "underline" }}>
         {node.children.map((c, i) => (
