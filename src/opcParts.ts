@@ -34,6 +34,12 @@ export function addRelationship(pkg: DocxPackage, relsPath: string, type: string
   return id;
 }
 
+/** Add the Relationship unless one of this type is there already (a document has one part of comments). */
+export function ensureRelationship(pkg: DocxPackage, relsPath: string, type: string, target: string): void {
+  const there = findElements(getPartText(pkg, relsPath) ?? "", "Relationship").some((r) => getAttr(r.openTag, "Type") === type);
+  if (!there) addRelationship(pkg, relsPath, type, target);
+}
+
 /** Ensure [Content_Types].xml has a Default for `ext` (e.g. png → image/png). */
 export function ensureDefaultContentType(pkg: DocxPackage, ext: string, contentType: string): void {
   const ct = getPartText(pkg, "[Content_Types].xml");

@@ -224,6 +224,18 @@ export function childElements(xml: string, from = 0, to: number = xml.length): E
   return out;
 }
 
+/** The direct children of a property element by name (the first of each): nested ones, such as the old
+ *  values inside w:rPrChange or the mark's w:rPr inside w:pPr, must not be taken for its own. */
+export function childMap(xml: string): Map<string, ElementSpan> {
+  const out = new Map<string, ElementSpan>();
+  for (const el of childElements(xml)) if (!out.has(el.name)) out.set(el.name, el);
+  return out;
+}
+
+/** The first direct child with this name. */
+export const childNamed = (xml: string, name: string, from = 0, to: number = xml.length): ElementSpan | undefined =>
+  childElements(xml, from, to).find((el) => el.name === name);
+
 /** Replace the element at `span` with `replacement`, leaving every other byte untouched. */
 export function replaceSpan(xml: string, span: ElementSpan, replacement: string): string {
   return xml.slice(0, span.outerStart) + replacement + xml.slice(span.outerEnd);
@@ -269,9 +281,12 @@ export function parseAttrs(openTag: string): Record<string, string> {
 
 // ── escaping ──────────────────────────────────────────────────────────────────────────────────
 
-/** Escape text content for XML (`&`, `<`, `>`). */
+// Characters that no XML file may hold, not even escaped. Pasted text can bring them, and Word then refuses the file.
+const NOT_IN_XML = /[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+/** Escape text content for XML (`&`, `<`, `>`), without the characters that XML can't hold. */
 export function escapeXmlText(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return s.replace(NOT_IN_XML, "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 /** Escape an attribute value for XML (text escapes plus quotes). */
@@ -292,7 +307,7 @@ export function unescapeXml(s: string): string {
         const code = body[1] === "x" || body[1] === "X"
           ? parseInt(body.slice(2), 16)
           : parseInt(body.slice(1), 10);
-        return Number.isFinite(code) ? String.fromCodePoint(code) : whole;
+        return code <= 0x10FFFF ? String.fromCodePoint(code) : whole;
       }
     }
   });

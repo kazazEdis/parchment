@@ -29,7 +29,7 @@ describe("footnotes: model marker round-trips", () => {
     const xml = `<w:document><w:body><w:p><w:r><w:t>Total</w:t></w:r><w:r><w:footnoteReference w:id="2"/></w:r></w:p></w:body></w:document>`;
     const p = parseDocument(xml).body[0] as P;
     const ref = p.children.find((n): n is FootnoteRef => n.type === "footnoteRef");
-    expect(ref).toEqual({ type: "footnoteRef", id: "2" });
+    expect(ref).toMatchObject({ type: "footnoteRef", id: "2" });
     expect(emitParagraph(p)).toContain(`<w:footnoteReference w:id="2"/>`);
   });
 });

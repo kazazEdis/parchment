@@ -9,24 +9,25 @@
 //  • undo/redo (a reducer keeps the document + a history of document.xml snapshots — cheap + exact)
 //  • paste from Word (text/html → runs, spliced at the caret via spliceRunRange)
 // The robustness trick: on any structural op we rebuild the active paragraph from the LIVE DOM
-// (capturing un-committed typing) and then apply the pure op — so model and view never desync.
+// (capturing un-committed typing) and then apply the pure op — so model and view never desync. What the paragraph
+// holds and the editor doesn't show (bookmarks, field codes…) is put back from the model (edit.withTypedRuns).
 //
 // Paragraphs containing hyperlinks/drawings render read-only. Block-splitting (Enter→new paragraph)
-// is still future. Not a full ProseMirror schema — but real inline editing, owned and light.
+// is done by splitting the paragraph. Not a full ProseMirror schema — but real inline editing, owned and light.
 import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { saveAs } from "file-saver";
 import { type DocxPackage, setPartText } from "./opc";
 import { parseComments } from "./comments";
 import { broadcastChannelTransport } from "./collab";
 import { createXmlCrdt, type XmlCrdt, type PeerPresence } from "./crdt";
-import { parseDocument, type Block, type Paragraph, type Run, type Inline } from "./model";
+import { parseDocument, paragraphText, type Block, type Paragraph, type Run, type Inline } from "./model";
 import { resolveTableStyleBorders, type StyleSheet } from "./styles";
 import { type Numbering } from "./numbering";
 import { effectiveParagraphProps, effectiveRunProps, markerRunProps, assignListNumbers } from "./resolve";
-import { paragraphCss, runCss, trackCss } from "./cssMap";
-import { toggleBoolean, toggleUnderline, setAlignment, formatRange, spliceRunRange, rangeUniform, rangeUnderlined, splitParagraph, mergeParagraphs, setListLevel, paragraphLength } from "./edit";
-import { redlineParagraph } from "./diff";
-import { insertRowAfter, deleteRow, appendColumn, deleteColumn } from "./tableEdit";
+import { paragraphCss, runCss, trackCss, drawingCss } from "./cssMap";
+import { resolveImageDataUrl } from "./images";
+import { toggleBoolean, toggleUnderline, setAlignment, formatRange, spliceRunRange, rangeUniform, rangeUnderlined, splitParagraph, mergeParagraphs, setListLevel, paragraphLength, isEditable, lookAt, withTypedRuns } from "./edit";
+import { insertRowAfter, deleteRow, appendColumn, deleteColumn, findTableContext } from "./tableEdit";
 import { insertImage } from "./imageInsert";
 import { wrapHyperlink } from "./linkEdit";
 import { ommlToMathML } from "./math";
@@ -38,11 +39,13 @@ import { patchParagraph, patchSpan, patchAll, emitParagraph } from "./serialize"
 import { twipsToPx } from "./units";
 import { fromPackage, allParagraphs, replaceText, acceptAllChanges, rejectAllChanges, addCommentToParagraph, addCommentToRange, saveBlob, type Doc } from "./doc";
 
-// Editable iff the paragraph has no non-run inline (hyperlink/drawing/math render read-only). An EMPTY
-// paragraph counts as editable (vacuous) — otherwise an empty table cell can't be clicked into or typed
-// in, so a value/variable can never be added where one didn't already exist.
-const isPureRuns = (p: Paragraph): boolean => p.children.every((n) => n.type === "run");
-const renderRunText = (text: string): string => text.replace(/\t/g, "    ");
+// Which state of a paragraph an element shows. The browser changes the element while a person types, so it is made
+// anew whenever the paragraph changed, and an element that shows an older state is never read.
+const versionOf = (documentXml: string, p: Paragraph): string => {
+  let hash = 5381;
+  for (let i = p.source.start; i < p.source.end; i++) hash = (hash * 33 + documentXml.charCodeAt(i)) | 0;
+  return hash.toString(36);
+};
 
 // Scoped toolbar styling (real :hover / :active / :disabled states, uniform icon buttons, grouped
 // clusters). Kept as one injected stylesheet so the package stays dependency-free (no CSS file to
@@ -82,44 +85,42 @@ const PML_TOOLBAR_CSS = `
 
 // ── live-DOM ↔ model helpers ──────────────────────────────────────────────────────────────────
 
+// The model text that a child of a paragraph element stands for. A pill shows a label, but means the text in data-raw.
+const shownText = (node: Node): string => {
+  const data = (node as HTMLElement).dataset;
+  return data?.marker != null ? "" : data?.raw ?? node.textContent ?? "";
+};
+
 /** Reconstruct a paragraph's runs from its contentEditable DOM (formatting-preserving). */
 function runsFromDom(el: HTMLElement, original: Paragraph): Run[] {
   const originalRuns = original.children.filter((n): n is Run => n.type === "run");
   const out: Run[] = [];
   el.childNodes.forEach((node) => {
-    const elNode = node.nodeType === Node.ELEMENT_NODE ? (node as HTMLElement) : null;
-    if (elNode?.dataset.marker != null) return;
-    // An atomic token pill shows a label but its MODEL text is the raw {tag} in data-raw.
-    const text = elNode?.dataset.raw != null ? elNode.dataset.raw : (node.textContent ?? "");
+    const text = shownText(node);
     if (!text) return;
-    let rPr: Run["rPr"] = {};
-    let track: Run["track"];
-    if (elNode) {
-      const ri = elNode.dataset.ri;
-      const r = ri != null ? originalRuns[Number(ri)] : undefined;
-      if (r) { rPr = r.rPr; track = r.track; }
-      else if (out.length) { rPr = out[out.length - 1].rPr; track = out[out.length - 1].track; }
-    } else if (out.length) { rPr = out[out.length - 1].rPr; track = out[out.length - 1].track; }
-    else if (originalRuns[0]) rPr = originalRuns[0].rPr;
+    const ri = (node as HTMLElement).dataset?.ri;
+    const like = (ri != null ? originalRuns[Number(ri)] : undefined) ?? out[out.length - 1] ?? originalRuns[0];
+    const rPr = like?.rPr ?? lookAt(original, 0);
     const last = out[out.length - 1];
-    if (last && last.rPr === rPr && last.track === track) last.text += text;
-    else { const run: Run = { type: "run", rPr, text }; if (track) run.track = track; out.push(run); }
+    if (last && last.rPr === rPr && last.track === like?.track) last.text += text;
+    else out.push({ type: "run", rPr, text, ...(like?.track ? { track: like.track } : {}) });
   });
-  return out.length ? out : [{ type: "run", rPr: originalRuns[0]?.rPr ?? {}, text: "" }];
+  return out;
 }
 
 /** Character offset of a (node, offset) DOM position within a paragraph's run text (markers excluded). */
 function caretOffset(paraEl: HTMLElement, container: Node, offset: number): number {
   let total = 0;
-  const spans = Array.from(paraEl.querySelectorAll<HTMLElement>("span[data-ri]"));
-  for (const span of spans) {
-    const tn = span.firstChild;
-    const raw = span.dataset.raw;                       // atomic pill → its model length is the raw {tag}
-    const len = raw != null ? raw.length : (span.textContent?.length ?? 0);
-    if (container === tn) return total + (raw != null ? (offset > 0 ? len : 0) : offset);
-    if (container === span) return total + (offset > 0 ? len : 0);
-    if (span.contains(container)) return total + (raw != null ? len : offset);
-    total += len;
+  for (const [i, node] of Array.from(paraEl.childNodes).entries()) {
+    if (container === paraEl && i >= offset) break;
+    const len = shownText(node).length;
+    if (container === paraEl || !node.contains(container)) { total += len; continue; }
+    if (!len) break;
+    if ((node as HTMLElement).dataset?.raw != null) return total + (offset > 0 ? len : 0); // one piece: before or after it
+    const range = document.createRange();
+    range.setStart(node, 0);
+    range.setEnd(container, offset);
+    return total + range.toString().length;
   }
   return total;
 }
@@ -141,21 +142,20 @@ function currentSelection(): Sel | null {
   return { index: Number(paraEl.dataset.pi), start: Math.min(a, b), end: Math.max(a, b) };
 }
 
-/** DOM (node, offset) for a character offset within a paragraph element's run spans. */
+/** DOM (node, offset) for a character offset within a paragraph element. */
 function locateOffset(paraEl: HTMLElement, offset: number): { node: Node; off: number } {
   let total = 0;
-  for (const span of Array.from(paraEl.querySelectorAll<HTMLElement>("span[data-ri]"))) {
-    const raw = span.dataset.raw;
-    const len = raw != null ? raw.length : (span.textContent?.length ?? 0);
-    if (offset <= total + len) {
-      // An atomic pill can't hold a caret inside it — land just before or just after the whole pill.
-      if (raw != null) return offset <= total ? { node: span, off: 0 } : { node: span, off: span.childNodes.length };
-      const tn = span.firstChild ?? span;
-      return { node: tn, off: offset - total };
-    }
-    total += len;
+  for (const [i, node] of Array.from(paraEl.childNodes).entries()) {
+    const len = shownText(node).length;
+    if (!len || offset > total + len) { total += len; continue; }
+    // A pill can't hold a caret inside it — land just before or just after the whole pill.
+    if ((node as HTMLElement).dataset?.raw != null) return { node: paraEl, off: offset <= total ? i : i + 1 };
+    let text: Node = node;
+    while (text.firstChild) text = text.firstChild;
+    return { node: text, off: Math.min(offset - total, text.textContent?.length ?? 0) };
   }
-  return { node: paraEl, off: paraEl.childNodes.length };
+  const last = paraEl.lastChild as HTMLElement | null;
+  return { node: paraEl, off: paraEl.childNodes.length - (last?.tagName === "BR" ? 1 : 0) };
 }
 
 /** Place the selection at [start, end) within paragraph element `paraEl`. */
@@ -201,8 +201,9 @@ function htmlToRuns(html: string, baseRPr: Run["rPr"]): Run[] {
   const walk = (node: Node, rPr: Run["rPr"]): void => {
     node.childNodes.forEach((child) => {
       if (child.nodeType === Node.TEXT_NODE) {
-        const text = (child.textContent ?? "").replace(/\s+/g, " ");
-        if (text) runs.push({ type: "run", rPr, text });
+        const text = (child.textContent ?? "").replace(/[ \t\r\n]+/g, " ");
+        const startsLine = !runs.length || runs[runs.length - 1].text.endsWith("\n");
+        if (text && !(startsLine && text === " ")) runs.push({ type: "run", rPr, text });
         return;
       }
       if (child.nodeType !== Node.ELEMENT_NODE) return;
@@ -219,16 +220,19 @@ function htmlToRuns(html: string, baseRPr: Run["rPr"]): Run[] {
       if ((st.textDecorationLine || st.textDecoration || "").includes("underline")) r.underline = "single";
       walk(el, r);
       if (tag === "br") runs.push({ type: "run", rPr, text: "\n" });
-      else if (tag === "p" || tag === "div") runs.push({ type: "run", rPr, text: " " });
+      else if (/^(p|div|li|tr|h[1-6])$/.test(tag) && runs.length && !runs[runs.length - 1].text.endsWith("\n")) runs.push({ type: "run", rPr, text: "\n" });
+      else if (tag === "td" || tag === "th") runs.push({ type: "run", rPr, text: "\t" });
     });
   };
   walk(doc.body, baseRPr);
+  while (/^[\n\t]$/.test(runs[runs.length - 1]?.text ?? "")) runs.pop(); // the end of the last paragraph is no new line
   return runs.length ? runs : [{ type: "run", rPr: baseRPr, text: "" }];
 }
 
 // ── reducer: document + undo/redo history (snapshots of document.xml) ─────────────────────────────
 
-interface EState { doc: Doc; past: string[]; future: string[] }
+/** `step` counts the undone and redone steps: the page then shows the model again, whatever was typed since. */
+interface EState { doc: Doc; past: string[]; future: string[]; step: number }
 type EAction =
   | { type: "commit"; produce: (d: Doc) => Doc }
   | { type: "undo" }
@@ -245,45 +249,23 @@ function reducer(s: EState, a: EAction): EState {
     case "commit": {
       const nd = a.produce(s.doc);
       if (nd === s.doc) return s;
-      return { doc: nd, past: [...s.past, s.doc.documentXml].slice(-100), future: [] };
+      return { ...s, doc: nd, past: [...s.past, s.doc.documentXml].slice(-100), future: [] };
     }
     case "undo": {
       if (!s.past.length) return s;
       const xml = s.past[s.past.length - 1];
-      return { doc: restoreXml(s.doc, xml), past: s.past.slice(0, -1), future: [s.doc.documentXml, ...s.future] };
+      return { doc: restoreXml(s.doc, xml), past: s.past.slice(0, -1), future: [s.doc.documentXml, ...s.future], step: s.step + 1 };
     }
     case "redo": {
       if (!s.future.length) return s;
       const xml = s.future[0];
-      return { doc: restoreXml(s.doc, xml), past: [...s.past, s.doc.documentXml], future: s.future.slice(1) };
+      return { doc: restoreXml(s.doc, xml), past: [...s.past, s.doc.documentXml], future: s.future.slice(1), step: s.step + 1 };
     }
     case "remote": {
       if (a.xml === s.doc.documentXml) return s;
       return { ...s, doc: restoreXml(s.doc, a.xml) };
     }
   }
-}
-
-/** Find the table (+ row index) that contains a paragraph, for table-structure edits. */
-function findTableContext(body: Block[], paragraph: Paragraph): { table: Table; rowIndex: number } | null {
-  for (const b of body) {
-    if (b.type !== "table") continue;
-    if (paragraph.source.start >= b.source.start && paragraph.source.end <= b.source.end) {
-      let rowIndex = 0;
-      b.rows.forEach((row, ri) => { if (paragraph.source.start >= row.source.start && paragraph.source.end <= row.source.end) rowIndex = ri; });
-      return { table: b, rowIndex };
-    }
-  }
-  return null;
-}
-
-/** Append a raw run's XML before a paragraph's closing tag. */
-function appendRunToParagraph(documentXml: string, p: Paragraph, runXml: string): string {
-  const outer = documentXml.slice(p.source.start, p.source.end);
-  const tail = "</w:p>";
-  if (!outer.endsWith(tail)) return documentXml;
-  const newOuter = outer.slice(0, outer.length - tail.length) + runXml + tail;
-  return documentXml.slice(0, p.source.start) + newOuter + documentXml.slice(p.source.end);
 }
 
 // A run's text split for display: plain "text" plus optional template tokens the host wants to
@@ -306,14 +288,14 @@ export interface EditorLabels {
   alignLeft?: string; alignCenter?: string; alignRight?: string; font?: string; size?: string;
   find?: string; replace?: string; track?: string; accept?: string; reject?: string;
   comment?: string; commentPrompt?: string; ai?: string; image?: string; link?: string;
-  addRow?: string; delRow?: string; addCol?: string; delCol?: string; download?: string;
+  addRow?: string; delRow?: string; addCol?: string; delCol?: string; download?: string; pageBreak?: string; columnBreak?: string;
 }
 const DEFAULT_LABELS: Required<EditorLabels> = {
   undo: "Undo", redo: "Redo", bold: "Bold", italic: "Italic", underline: "Underline",
   alignLeft: "Align left", alignCenter: "Align center", alignRight: "Align right", font: "Font", size: "Size",
   find: "Find", replace: "Replace", track: "Track", accept: "Accept", reject: "Reject",
   comment: "Comment", commentPrompt: "Comment:", ai: "AI", image: "Image", link: "Link",
-  addRow: "Add row", delRow: "Delete row", addCol: "Add column", delCol: "Delete column", download: "Download .docx",
+  addRow: "Add row", delRow: "Delete row", addCol: "Add column", delCol: "Delete column", download: "Download .docx", pageBreak: "Page break", columnBreak: "Column break",
 };
 const FONT_CHOICES = ["Calibri", "Arial", "Times New Roman", "Georgia", "Verdana", "Cambria", "Carlito"];
 const SIZE_CHOICES = [8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 36];
@@ -322,7 +304,7 @@ export function DocxEditor({ initialPackage, collabChannel, onAiRewrite, onChang
   const L = { ...DEFAULT_LABELS, ...labels };
   const fontChoices = fonts && fonts.length ? fonts : FONT_CHOICES;
   const [ttMenu, setTtMenu] = useState<"font" | "size" | null>(null);   // typography dropdown open state
-  const [state, dispatch] = useReducer(reducer, undefined, () => ({ doc: fromPackage(initialPackage), past: [], future: [] }));
+  const [state, dispatch] = useReducer(reducer, undefined, () => ({ doc: fromPackage(initialPackage), past: [], future: [], step: 0 }));
   const { doc } = state;
   // Notify the host of the current document on every change (initial + each edit) — lets a parent
   // drive an external Save / live preview from the edited bytes (doc.ts `save`/`saveBlob`).
@@ -332,11 +314,14 @@ export function DocxEditor({ initialPackage, collabChannel, onAiRewrite, onChang
   const [find, setFind] = useState("");
   const [replace, setReplace] = useState("");
   const [status, setStatus] = useState("");
-  const activeElRef = useRef<HTMLElement | null>(null);
   const pendingSel = useRef<Sel | null>(null);
 
   const ctx = useMemo(() => ({ sheet: doc.styles as StyleSheet, numbering: doc.numbering as Numbering, markers: assignListNumbers(doc.model, doc.numbering) }), [doc]);
-  const comments = useMemo(() => parseComments(doc.commentsXml), [doc.commentsXml]);
+  // A comment whose mark is gone (undone, or its text deleted) stays in its part but belongs to nothing.
+  const comments = useMemo(() => parseComments(doc.commentsXml).filter((c) => doc.documentXml.includes(`<w:commentReference w:id="${c.id}"`)), [doc.commentsXml, doc.documentXml]);
+
+  const paragraphEl = (index: number | null): HTMLElement | null =>
+    index == null ? null : canvasWrapRef.current?.querySelector<HTMLElement>(`[data-pi="${index}"]`) ?? null;
 
   // Collaboration: CRDT (Yjs over document.xml) — concurrent edits merge conflict-free, echo-guarded.
   const crdtRef = useRef<XmlCrdt | null>(null);
@@ -393,84 +378,88 @@ export function DocxEditor({ initialPackage, collabChannel, onAiRewrite, onChang
     const s = pendingSel.current;
     if (!s) return;
     pendingSel.current = null;
-    const el = document.querySelector<HTMLElement>(`[data-pi="${s.index}"]`);
+    const el = paragraphEl(s.index);
     if (el) { el.focus(); restoreSelection(el, s.start, s.end); }
   });
 
   const commit = useCallback((produce: (d: Doc) => Doc) => dispatch({ type: "commit", produce }), []);
 
-  /** Build the active paragraph from the live DOM (captures un-committed typing), apply `op`, write back. */
-  const editActiveParagraph = useCallback((index: number, el: HTMLElement, op: (live: Paragraph) => Paragraph) => {
+  /** Replace blocks of the document with new XML. */
+  const write = (d: Doc, newXml: string): Doc => {
+    if (newXml === d.documentXml) return d;
+    setPartText(d.pkg, "word/document.xml", newXml);
+    return { ...d, documentXml: newXml, model: parseDocument(newXml) };
+  };
+
+  /** The paragraph with what was typed into its element since the last commit. */
+  const typedInto = (d: Doc, p: Paragraph, el: HTMLElement | null): Paragraph =>
+    el && isEditable(p) && el.dataset.v === versionOf(d.documentXml, p) ? withTypedRuns(p, runsFromDom(el, p)) : p;
+
+  /** Build the paragraph from the live DOM (captures un-committed typing), apply `op`, write back. */
+  const editParagraph = useCallback((index: number, op: (live: Paragraph) => Paragraph = (p) => p) => {
+    const el = paragraphEl(index);
+    const meta = track ? { author: "You", date: new Date().toISOString() } : undefined;
     commit((d) => {
       const model = allParagraphs(d.model)[index];
       if (!model) return d;
-      const live: Paragraph = { ...model, children: runsFromDom(el, model) };
-      const next = op(live);
-      const newXml = patchParagraph(d.documentXml, next);
-      setPartText(d.pkg, "word/document.xml", newXml);
-      return { ...d, documentXml: newXml, model: parseDocument(newXml) };
+      let next = op(typedInto(d, model, el));
+      if (meta) next = { ...withTypedRuns(model, next.children.filter((n): n is Run => n.type === "run"), meta), pPr: next.pPr };
+      return next === model || (next.children === model.children && next.pPr === model.pPr) ? d : write(d, patchParagraph(d.documentXml, next));
     });
-  }, [commit]);
+  }, [commit, track]);
 
-  // Commit typed text on blur (track-changes mode → diff into redlines).
-  const commitBlur = useCallback((index: number, el: HTMLElement) => {
-    editActiveParagraph(index, el, (live) => {
-      if (!track) return live;
-      const text = live.children.filter((n): n is Run => n.type === "run").map((r) => r.text).join("");
-      return redlineParagraph(allParagraphs(doc.model)[index]!, text, { author: "You", date: new Date().toISOString() });
-    });
-  }, [editActiveParagraph, track, doc.model]);
+  // Commit typed text on blur. Another window in front takes the focus too, but the caret must still be there after it.
+  const commitBlur = useCallback((index: number) => {
+    if (document.activeElement === paragraphEl(index)) pendingSel.current = currentSelection();
+    editParagraph(index);
+  }, [editParagraph]);
 
   // Toolbar formatting: range-aware when there is a non-empty selection, else whole paragraph.
   const format = useCallback((rangeOp: (p: Paragraph, s: number, e: number) => Paragraph, wholeOp: (p: Paragraph) => Paragraph) => {
-    const el = activeElRef.current;
-    if (!el || activeIndex == null) return;
+    if (activeIndex == null) return;
     const sel = currentSelection();
-    if (sel && sel.index === activeIndex && sel.end > sel.start) {
-      pendingSel.current = sel;
-      editActiveParagraph(activeIndex, el, (live) => rangeOp(live, sel.start, sel.end));
-    } else {
-      editActiveParagraph(activeIndex, el, wholeOp);
-    }
-  }, [activeIndex, editActiveParagraph]);
+    const own = sel && sel.index === activeIndex ? sel : null;
+    pendingSel.current = own;
+    editParagraph(activeIndex, own && own.end > own.start ? (live) => rangeOp(live, own.start, own.end) : wholeOp);
+  }, [activeIndex, editParagraph]);
 
   const onBold = () => format((p, s, e) => formatRange(p, s, e, { bold: !rangeUniform(p, s, e, "bold") }), (p) => toggleBoolean(p, "bold"));
   const onItalic = () => format((p, s, e) => formatRange(p, s, e, { italic: !rangeUniform(p, s, e, "italic") }), (p) => toggleBoolean(p, "italic"));
   const onUnderline = () => format((p, s, e) => formatRange(p, s, e, { underline: rangeUnderlined(p, s, e) ? "none" : "single" }), (p) => toggleUnderline(p));
   // Font family / size — apply to the selection, else the whole active paragraph (formatRange both ways).
-  const onFont = (name: string) => format((p, s, e) => formatRange(p, s, e, { fonts: { ascii: name } }), (p) => formatRange(p, 0, paragraphLength(p), { fonts: { ascii: name } }));
+  // č, ć and đ are in "hAnsi": a font for "ascii" alone would leave them in the old one.
+  const fontPatch = (name: string): Partial<Run["rPr"]> => ({ fonts: { ascii: name, hAnsi: name, cs: name } });
+  const onFont = (name: string) => format((p, s, e) => formatRange(p, s, e, fontPatch(name)), (p) => formatRange(p, 0, paragraphLength(p), fontPatch(name)));
   const onFontSize = (pt: number) => format((p, s, e) => formatRange(p, s, e, { fontSize: pt }), (p) => formatRange(p, 0, paragraphLength(p), { fontSize: pt }));
 
-  const onPaste = useCallback((index: number, el: HTMLElement, e: React.ClipboardEvent) => {
+  /** Put text in the place of the selection, looking like the text before it, and the caret after it. */
+  const insertRuns = useCallback((index: number, sel: Sel, runsLike: (look: Run["rPr"]) => Run[]) => {
+    const end = sel.start + runsLike({}).reduce((a, r) => a + r.text.length, 0);
+    pendingSel.current = { index, start: end, end };
+    editParagraph(index, (live) => spliceRunRange(live, sel.start, sel.end, runsLike(lookAt(live, sel.start))));
+  }, [editParagraph]);
+
+  const onPaste = useCallback((index: number, e: React.ClipboardEvent) => {
     e.preventDefault();
     const html = e.clipboardData.getData("text/html");
-    const text = e.clipboardData.getData("text/plain");
-    const model = allParagraphs(doc.model)[index];
-    const base = model?.children.find((n): n is Run => n.type === "run")?.rPr ?? {};
-    const runs = html ? htmlToRuns(html, base) : [{ type: "run" as const, rPr: base, text }];
-    const sel = currentSelection() ?? { index, start: 0, end: 0 };
-    const insertedLen = runs.reduce((a, r) => a + r.text.length, 0);
-    pendingSel.current = { index, start: sel.start + insertedLen, end: sel.start + insertedLen };
-    editActiveParagraph(index, el, (live) => spliceRunRange(live, sel.start, sel.end, runs));
-  }, [doc.model, editActiveParagraph]);
+    const text = e.clipboardData.getData("text/plain").replace(/\r\n?/g, "\n");
+    const sel = currentSelection();
+    if (sel) insertRuns(index, sel, (look) => (html ? htmlToRuns(html, look) : [{ type: "run", rPr: look, text }]));
+  }, [insertRuns]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Table structure edits operate on the table containing the active paragraph (pure string ops).
-  const tableOp = useCallback((fn: (xml: string, t: Table, ri: number) => string) => {
+  const tableOp = useCallback((fn: (xml: string, t: Table, row: number, column: number) => string) => {
     if (activeIndex == null) return;
     const idx = activeIndex;
+    editParagraph(idx); // what was typed there first
     commit((d) => {
       const p = allParagraphs(d.model)[idx];
-      if (!p) return d;
-      const tc = findTableContext(d.model.body, p);
-      if (!tc) return d;
-      const newXml = fn(d.documentXml, tc.table, tc.rowIndex);
-      if (newXml === d.documentXml) return d;
-      setPartText(d.pkg, "word/document.xml", newXml);
-      return { ...d, documentXml: newXml, model: parseDocument(newXml) };
+      const at = p && findTableContext(d.model.body, p);
+      return at ? write(d, fn(d.documentXml, at.table, at.rowIndex, at.columnIndex)) : d;
     });
-  }, [activeIndex, commit]);
+  }, [activeIndex, commit, editParagraph]);
 
   const onInsertImage = useCallback(async (file: File) => {
     if (activeIndex == null) return;
@@ -481,14 +470,12 @@ export function DocxEditor({ initialPackage, collabChannel, onAiRewrite, onChang
     try { const bmp = await createImageBitmap(file); cy = Math.round(cx * (bmp.height / bmp.width)); } catch { /* keep default */ }
     const { runXml } = insertImage(doc.pkg, { bytes, ext, widthEmu: cx, heightEmu: cy, name: file.name }); // media/rel/CT: once, outside reducer
     const idx = activeIndex;
+    editParagraph(idx);
     commit((d) => {
       const p = allParagraphs(d.model)[idx];
-      if (!p) return d;
-      const newXml = appendRunToParagraph(d.documentXml, p, runXml);
-      setPartText(d.pkg, "word/document.xml", newXml);
-      return { ...d, documentXml: newXml, model: parseDocument(newXml) };
+      return p ? write(d, patchParagraph(d.documentXml, { ...p, children: [...p.children, { type: "raw", xml: runXml }] })) : d;
     });
-  }, [activeIndex, commit, doc.pkg]);
+  }, [activeIndex, commit, editParagraph, doc.pkg]);
 
   const onAddLink = useCallback(() => {
     if (activeIndex == null) return;
@@ -498,48 +485,34 @@ export function DocxEditor({ initialPackage, collabChannel, onAiRewrite, onChang
     if (!url) return;
     const rId = addRelationship(doc.pkg, "word/_rels/document.xml.rels", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink", url, "External"); // once, outside reducer
     const s = sel;
+    editParagraph(s.index);
     commit((d) => {
       const p = allParagraphs(d.model)[s.index];
-      if (!p) return d;
-      const newXml = wrapHyperlink(d.documentXml, p, s.start, s.end, rId);
-      setPartText(d.pkg, "word/document.xml", newXml);
-      return { ...d, documentXml: newXml, model: parseDocument(newXml) };
+      return p ? write(d, wrapHyperlink(d.documentXml, p, s.start, s.end, rId)) : d;
     });
-  }, [activeIndex, commit, doc.pkg]);
+  }, [activeIndex, commit, editParagraph, doc.pkg]);
 
   // AI assist: rewrite the selection via a product-supplied callback (wire it to Claude). Honors
   // track-changes (the rewrite lands as runs the diff/accept-reject flow can redline).
   const onAi = useCallback(async () => {
     if (activeIndex == null || !onAiRewrite) return;
     const sel = currentSelection();
-    const el = activeElRef.current;
-    if (!el || !sel || sel.index !== activeIndex || sel.end <= sel.start) { window.alert("Select text for the AI to rewrite."); return; }
+    if (!sel || sel.index !== activeIndex || sel.end <= sel.start) { window.alert("Select text for the AI to rewrite."); return; }
     const model = allParagraphs(doc.model)[sel.index];
     if (!model) return;
-    const live: Paragraph = { ...model, children: runsFromDom(el, model) };
-    const fullText = live.children.filter((n): n is Run => n.type === "run").map((r) => r.text).join("");
-    const selectedText = fullText.slice(sel.start, sel.end);
+    const selectedText = paragraphText(typedInto(doc, model, paragraphEl(sel.index))).slice(sel.start, sel.end);
     const instruction = window.prompt("AI instruction (e.g. “make it more formal”):");
     if (!instruction) return;
     let result: string;
     try { result = await onAiRewrite(selectedText, instruction); } catch { window.alert("AI request failed."); return; }
     if (result == null) return;
-    const s = sel;
-    const rPr = live.children.find((n): n is Run => n.type === "run")?.rPr ?? {};
-    commit((d) => {
-      const p = allParagraphs(d.model)[s.index];
-      if (!p) return d;
-      const np = spliceRunRange(p, s.start, s.end, [{ type: "run", rPr, text: result }]);
-      const newXml = patchParagraph(d.documentXml, np);
-      setPartText(d.pkg, "word/document.xml", newXml);
-      return { ...d, documentXml: newXml, model: parseDocument(newXml) };
-    });
-  }, [activeIndex, onAiRewrite, doc.model, commit]);
+    insertRuns(sel.index, sel, (look) => [{ type: "run", rPr: look, text: result }]);
+  }, [activeIndex, onAiRewrite, doc, insertRuns]);
 
   // Enter → split the active paragraph at the caret (deleting any selection first).
   const splitActive = useCallback(() => {
-    const el = activeElRef.current;
-    if (!el || activeIndex == null) return;
+    if (activeIndex == null) return;
+    const el = paragraphEl(activeIndex);
     const sel = currentSelection();
     const start = sel && sel.index === activeIndex ? sel.start : 0;
     const end = sel && sel.index === activeIndex ? sel.end : start;
@@ -548,59 +521,67 @@ export function DocxEditor({ initialPackage, collabChannel, onAiRewrite, onChang
     commit((d) => {
       const model = allParagraphs(d.model)[idx];
       if (!model) return d;
-      const live: Paragraph = { ...model, children: runsFromDom(el, model) };
+      const live = typedInto(d, model, el);
       const cleared = end > start ? spliceRunRange(live, start, end, []) : live;
       const [p1, p2] = splitParagraph(cleared, start);
-      const newXml = patchSpan(d.documentXml, model.source, emitParagraph(p1) + emitParagraph(p2));
-      setPartText(d.pkg, "word/document.xml", newXml);
-      return { ...d, documentXml: newXml, model: parseDocument(newXml) };
+      return write(d, patchSpan(d.documentXml, model.source, emitParagraph(p1) + emitParagraph(p2)));
     });
     setActiveIndex(idx + 1);
   }, [activeIndex, commit]);
 
   // Backspace at start of a paragraph → merge it into the previous one.
   const mergeActive = useCallback(() => {
-    const el = activeElRef.current;
-    if (!el || activeIndex == null || activeIndex === 0) return;
+    if (activeIndex == null || activeIndex === 0) return;
     const idx = activeIndex;
-    const prevModel = allParagraphs(doc.model)[idx - 1];
-    if (!prevModel) return;
-    pendingSel.current = { index: idx - 1, start: paragraphLength(prevModel), end: paragraphLength(prevModel) };
+    const el = paragraphEl(idx);
+    const [before, active] = allParagraphs(doc.model).slice(idx - 1, idx + 1);
+    // Only with its neighbour in the same place: the last paragraph of a cell can't swallow the first of the next.
+    const isNext = (xml: string, prev: Paragraph, cur: Paragraph): boolean => prev.source.end <= cur.source.start && !xml.slice(prev.source.end, cur.source.start).trim();
+    if (!active || !isNext(doc.documentXml, before, active)) return;
+    pendingSel.current = { index: idx - 1, start: paragraphLength(before), end: paragraphLength(before) };
     commit((d) => {
-      const cur = allParagraphs(d.model)[idx];
-      const prev = allParagraphs(d.model)[idx - 1];
-      if (!cur || !prev || !(prev.source.end <= cur.source.start && cur.source.start - prev.source.end < 24)) return d;
-      const merged = mergeParagraphs(prev, { ...cur, children: runsFromDom(el, cur) });
-      const newXml = patchAll(d.documentXml, [
-        { span: prev.source, xml: emitParagraph(merged) },
+      const [prev, cur] = allParagraphs(d.model).slice(idx - 1, idx + 1);
+      if (!cur || !isNext(d.documentXml, prev, cur)) return d;
+      return write(d, patchAll(d.documentXml, [
+        { span: prev.source, xml: emitParagraph(mergeParagraphs(prev, typedInto(d, cur, el))) },
         { span: cur.source, xml: "" },
-      ]);
-      setPartText(d.pkg, "word/document.xml", newXml);
-      return { ...d, documentXml: newXml, model: parseDocument(newXml) };
+      ]));
     });
     setActiveIndex(idx - 1);
-  }, [activeIndex, commit, doc.model]);
+  }, [activeIndex, commit, doc]);
 
   // Tab / Shift+Tab → indent / outdent (list level or left indent).
   const indentActive = useCallback((delta: number) => {
-    const el = activeElRef.current;
-    if (!el || activeIndex == null) return;
+    if (activeIndex == null) return;
     pendingSel.current = currentSelection();
-    editActiveParagraph(activeIndex, el, (live) => setListLevel(live, delta));
-  }, [activeIndex, editActiveParagraph]);
+    editParagraph(activeIndex, (live) => setListLevel(live, delta));
+  }, [activeIndex, editParagraph]);
+
+  // What was typed and not committed yet is a step of its own, which is undone first.
+  const step = useCallback((type: "undo" | "redo") => {
+    pendingSel.current = currentSelection();
+    if (activeIndex != null) editParagraph(activeIndex);
+    dispatch({ type });
+  }, [activeIndex, editParagraph]);
 
   const onKeyDown = useCallback((e: React.KeyboardEvent) => {
+    if (!(e.target as HTMLElement).closest("[data-pi]")) return; // a key in the search field is none of the document's
     if (e.ctrlKey || e.metaKey) {
       const k = e.key.toLowerCase();
-      if (k === "z" && !e.shiftKey) { e.preventDefault(); dispatch({ type: "undo" }); }
-      else if (k === "y" || (k === "z" && e.shiftKey)) { e.preventDefault(); dispatch({ type: "redo" }); }
+      if (k === "z" && !e.shiftKey) { e.preventDefault(); step("undo"); }
+      else if (k === "y" || (k === "z" && e.shiftKey)) { e.preventDefault(); step("redo"); }
       else if (k === "b") { e.preventDefault(); onBold(); }
       else if (k === "i") { e.preventDefault(); onItalic(); }
       else if (k === "u") { e.preventDefault(); onUnderline(); }
       return;
     }
-    if (activeIndex == null || !activeElRef.current) return;
-    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); splitActive(); }
+    if (activeIndex == null) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const sel = currentSelection();
+      if (!e.shiftKey) splitActive();
+      else if (sel) insertRuns(activeIndex, sel, (look) => [{ type: "run", rPr: look, text: "\n" }]);
+    }
     else if (e.key === "Tab") { e.preventDefault(); indentActive(e.shiftKey ? -1 : 1); }
     else if (e.key === "Backspace" || e.key === "Delete") {
       if (deletionHitsLocked(e.key === "Backspace" ? "back" : "fwd")) { e.preventDefault(); return; }   // protect loop controls
@@ -609,11 +590,13 @@ export function DocxEditor({ initialPackage, collabChannel, onAiRewrite, onChang
         if (sel && sel.index === activeIndex && sel.start === 0 && sel.end === 0 && activeIndex > 0) { e.preventDefault(); mergeActive(); }
       }
     }
-  }, [activeIndex, onBold, onItalic, onUnderline, splitActive, mergeActive, indentActive]);
+  }, [activeIndex, onBold, onItalic, onUnderline, splitActive, mergeActive, indentActive, insertRuns, step]);
 
   const doReplace = () => {
     if (!find) return;
-    commit((d) => { const r = replaceText(d, find, replace); setStatus(r.count ? `Replaced ${r.count}` : "No matches"); return r.doc; });
+    const r = replaceText(doc, find, replace);
+    setStatus(r.count ? `Replaced ${r.count}` : "No matches");
+    commit(() => r.doc);
   };
   const download = async () => saveAs(await saveBlob(doc), "document.docx");
 
@@ -628,10 +611,12 @@ export function DocxEditor({ initialPackage, collabChannel, onAiRewrite, onChang
   // data-ri, so the DOM→model commit + caret math are identical to a single plain span. With no
   // `tokenize` (or a single "text" token) this collapses to exactly the previous one-span render.
   const runSpans = (text: string, baseStyle: React.CSSProperties, track: Run["track"], keyBase: string, ri?: number): React.ReactNode[] => {
-    const segs = tokenize ? tokenize(text) : [{ text, kind: "text" as const }];
+    const segs = text.split(/([\f\v])/).flatMap((part): EditorToken[] =>
+      part === "\f" ? [{ text: part, kind: "field", label: L.pageBreak }] : part === "\v" ? [{ text: part, kind: "field", label: L.columnBreak }]
+      : tokenize ? tokenize(part) : [{ text: part, kind: "text" }]);
     return segs.filter((s) => s.text).map((s, si) => {
       if (s.kind === "text") {
-        return <span key={`${keyBase}-${si}`} data-ri={ri} style={track ? { ...baseStyle, ...trackCss(track.type) } : baseStyle}>{renderRunText(s.text)}</span>;
+        return <span key={`${keyBase}-${si}`} data-ri={ri} style={track ? { ...baseStyle, ...trackCss(track.type) } : baseStyle}>{s.text}</span>;
       }
       // Atomic pill: non-editable, shows the label, but carries the raw {tag} in data-raw so the
       // commit + caret math use the real model text. title surfaces the actual tag on hover.
@@ -651,7 +636,8 @@ export function DocxEditor({ initialPackage, collabChannel, onAiRewrite, onChang
     if (n.type === "hyperlink") return <a key={key} style={{ color: "#0563C1", textDecoration: "underline" }}>{n.children.map((c, i) => renderInlineStatic(c, paraPPr, i))}</a>;
     if (n.type === "footnoteRef") return <sup key={key} style={{ color: "#1C5742", fontSize: "0.7em" }}>{n.id}</sup>;
     if (n.type === "math") return <span key={key} dangerouslySetInnerHTML={{ __html: ommlToMathML(n.omml) }} />;
-    return null;
+    const src = n.type === "drawing" && n.rEmbed ? resolveImageDataUrl(doc.pkg, n.rEmbed, "word/_rels/document.xml.rels") : undefined;
+    return src && n.type === "drawing" ? <img key={key} src={src} alt={n.alt ?? ""} style={{ maxWidth: "100%", ...drawingCss(n.widthEmu, n.heightEmu) }} /> : null;
   };
 
   const renderParagraph = (p: Paragraph, tableStyleId?: string): React.ReactElement => {
@@ -665,29 +651,28 @@ export function DocxEditor({ initialPackage, collabChannel, onAiRewrite, onChang
     const marker = ctx.markers.get(p);
     const markerEl = marker !== undefined ? <span data-marker contentEditable={false} style={{ ...runCss(markerRunProps(ctx.sheet, ctx.numbering, p.pPr)), userSelect: "none", marginRight: "0.4em" }}>{marker}</span> : null;
     const runs = p.children.filter((n): n is Run => n.type === "run");
-    const hasText = runs.some((r) => r.text.length > 0);
+    const text = paragraphText(p);
+    const shows = { whiteSpace: "pre-wrap", tabSize: "0.5in" } as const;
 
-    if (!isPureRuns(p)) {
-      return <p key={index} style={{ margin: 0, ...paragraphCss(eff, font) }}>{markerEl}{p.children.length ? p.children.map((n, i) => renderInlineStatic(n, p.pPr, i, tableStyleId)) : <br />}</p>;
+    if (!isEditable(p)) {
+      return <p key={index} style={{ margin: 0, ...shows, ...paragraphCss(eff, font) }}>{markerEl}{p.children.length ? p.children.map((n, i) => renderInlineStatic(n, p.pPr, i, tableStyleId)) : <br />}</p>;
     }
+    const version = versionOf(doc.documentXml, p);
     return (
       <p
-        key={index}
+        key={`${index}:${version}:${state.step}`}
         data-pi={index}
+        data-v={version}
         contentEditable
         suppressContentEditableWarning
-        onFocus={(e) => { setActiveIndex(index); activeElRef.current = e.currentTarget; }}
-        onBlur={(e) => commitBlur(index, e.currentTarget)}
-        onPaste={(e) => onPaste(index, e.currentTarget, e)}
-        style={{ margin: 0, outline: activeIndex === index ? "1px solid #1C5742" : "none", borderRadius: 2, ...paragraphCss(eff, font) }}
+        onFocus={() => setActiveIndex(index)}
+        onBlur={() => commitBlur(index)}
+        onPaste={(e) => onPaste(index, e)}
+        style={{ margin: 0, ...shows, outline: activeIndex === index ? "1px solid #1C5742" : "none", borderRadius: 2, ...paragraphCss(eff, font) }}
       >
         {markerEl}
-        {hasText
-          ? runs.filter((r) => r.text.length > 0).flatMap((r, i) => {
-              const css = runCss(effectiveRunProps(ctx.sheet, ctx.numbering, p.pPr, r.rPr, tableStyleId));
-              return runSpans(r.text, css, r.track, String(i), i);
-            })
-          : <br />}
+        {runs.flatMap((r, i) => (r.text ? runSpans(r.text, runCss(effectiveRunProps(ctx.sheet, ctx.numbering, p.pPr, r.rPr, tableStyleId)), r.track, String(i), i) : []))}
+        {(!text || text.endsWith("\n")) && <br />}
       </p>
     );
   };
@@ -759,8 +744,8 @@ export function DocxEditor({ initialPackage, collabChannel, onAiRewrite, onChang
       <style>{PML_TOOLBAR_CSS}</style>
       <div className="pml-tb">
         <div className="pml-grp">
-          <button className="pml-btn" onMouseDown={md} onClick={() => dispatch({ type: "undo" })} disabled={!state.past.length} title={`${L.undo} (Ctrl+Z)`}><span className="pml-ico">↶</span></button>
-          <button className="pml-btn" onMouseDown={md} onClick={() => dispatch({ type: "redo" })} disabled={!state.future.length} title={`${L.redo} (Ctrl+Y)`}><span className="pml-ico">↷</span></button>
+          <button className="pml-btn" onMouseDown={md} onClick={() => step("undo")} disabled={!state.past.length} title={`${L.undo} (Ctrl+Z)`}><span className="pml-ico">↶</span></button>
+          <button className="pml-btn" onMouseDown={md} onClick={() => step("redo")} disabled={!state.future.length} title={`${L.redo} (Ctrl+Y)`}><span className="pml-ico">↷</span></button>
         </div>
         {sep}
         <div className="pml-grp">
@@ -770,9 +755,9 @@ export function DocxEditor({ initialPackage, collabChannel, onAiRewrite, onChang
         </div>
         {sep}
         <div className="pml-grp">
-          <button className="pml-btn" onMouseDown={md} onClick={() => format((p) => p, (p) => setAlignment(p, "left"))} title={L.alignLeft}>{alignIcon("left")}</button>
-          <button className="pml-btn" onMouseDown={md} onClick={() => format((p) => p, (p) => setAlignment(p, "center"))} title={L.alignCenter}>{alignIcon("center")}</button>
-          <button className="pml-btn" onMouseDown={md} onClick={() => format((p) => p, (p) => setAlignment(p, "right"))} title={L.alignRight}>{alignIcon("right")}</button>
+          <button className="pml-btn" onMouseDown={md} onClick={() => format((p) => setAlignment(p, "left"), (p) => setAlignment(p, "left"))} title={L.alignLeft}>{alignIcon("left")}</button>
+          <button className="pml-btn" onMouseDown={md} onClick={() => format((p) => setAlignment(p, "center"), (p) => setAlignment(p, "center"))} title={L.alignCenter}>{alignIcon("center")}</button>
+          <button className="pml-btn" onMouseDown={md} onClick={() => format((p) => setAlignment(p, "right"), (p) => setAlignment(p, "right"))} title={L.alignRight}>{alignIcon("right")}</button>
         </div>
         {sep}
         {/* Font family + size — custom dropdowns (onMouseDown preventDefault keeps the editor selection,
@@ -812,6 +797,7 @@ export function DocxEditor({ initialPackage, collabChannel, onAiRewrite, onChang
               const sel = currentSelection(); // capture before the modal prompt collapses it
               const text = window.prompt(L.commentPrompt);
               if (!text) return;
+              editParagraph(activeIndex);
               if (sel && sel.index === activeIndex && sel.end > sel.start) {
                 const s = sel;
                 commit((d) => addCommentToRange(d, s.index, s.start, s.end, { author: "You", text }));
@@ -832,7 +818,7 @@ export function DocxEditor({ initialPackage, collabChannel, onAiRewrite, onChang
           <button className="pml-btn pml-text" onMouseDown={md} onClick={() => tableOp(insertRowAfter)} title={L.addRow}>+R</button>
           <button className="pml-btn pml-text" onMouseDown={md} onClick={() => tableOp(deleteRow)} title={L.delRow}>−R</button>
           <button className="pml-btn pml-text" onMouseDown={md} onClick={() => tableOp((x, t) => appendColumn(x, t))} title={L.addCol}>+C</button>
-          <button className="pml-btn pml-text" onMouseDown={md} onClick={() => tableOp((x, t) => deleteColumn(x, t, 0))} title={L.delCol}>−C</button>
+          <button className="pml-btn pml-text" onMouseDown={md} onClick={() => tableOp((x, t, _row, column) => deleteColumn(x, t, column))} title={L.delCol}>−C</button>
         </div>
         <input ref={fileInputRef} type="file" accept="image/*" style={{ display: "none" }} onChange={(e) => { const f = e.target.files?.[0]; if (f) void onInsertImage(f); e.target.value = ""; }} />
         <span style={{ flex: 1 }} />

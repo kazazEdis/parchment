@@ -41,12 +41,12 @@ describe("fields: fldSimple cached result renders", () => {
 
 describe("fields: page number without a cached result", () => {
   const field = (instr: string, result = "") => `<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>${instr}</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>${result}<w:r><w:rPr><w:b/></w:rPr><w:fldChar w:fldCharType="end"/></w:r>`;
-  const runs = (body: string) => (parseDocument(`<w:document><w:body><w:p>${body}</w:p></w:body></w:document>`).body[0] as P).children;
+  const runs = (body: string) => (parseDocument(`<w:document><w:body><w:p>${body}</w:p></w:body></w:document>`).body[0] as P).children.filter((n) => n.type === "run");
 
   it("still yields a run that the page view can fill", () => {
-    expect(runs(field("PAGE") + field("NUMPAGES"))).toEqual([
-      { type: "run", rPr: { bold: true }, text: "1", field: "PAGE" },
-      { type: "run", rPr: { bold: true }, text: "1", field: "NUMPAGES" },
+    expect(runs(field("PAGE") + field("NUMPAGES"))).toMatchObject([
+      { type: "run", rPr: { bold: true }, text: "1", field: "PAGE", placeholder: true },
+      { type: "run", rPr: { bold: true }, text: "1", field: "NUMPAGES", placeholder: true },
     ]);
   });
 

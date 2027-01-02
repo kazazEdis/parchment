@@ -4,41 +4,10 @@
 // diff between two arbitrary versions is a distinctive contract/offer-review capability.
 import { type Run, type Paragraph, type TrackChange, paragraphText } from "./model";
 import type { RunProps } from "./props";
+import { isEditable, retyped, withTypedRuns } from "./edit";
+import { diffTokens, tokenize } from "./words";
 
-/** Tokenize into word and whitespace tokens (whitespace kept so spacing survives the diff). */
-function tokenize(s: string): string[] {
-  return s.match(/\s+|\S+/g) ?? [];
-}
-
-type Seg = { type: "eq" | "del" | "ins"; text: string };
-
-/** Longest-common-subsequence diff over token arrays → a coalesced edit script. */
-export function diffTokens(a: string[], b: string[]): Seg[] {
-  const n = a.length;
-  const m = b.length;
-  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
-  for (let i = n - 1; i >= 0; i--) {
-    for (let j = m - 1; j >= 0; j--) {
-      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
-    }
-  }
-  const out: Seg[] = [];
-  const push = (type: Seg["type"], text: string): void => {
-    const last = out[out.length - 1];
-    if (last && last.type === type) last.text += text;
-    else out.push({ type, text });
-  };
-  let i = 0;
-  let j = 0;
-  while (i < n && j < m) {
-    if (a[i] === b[j]) { push("eq", a[i]); i++; j++; }
-    else if (dp[i + 1][j] >= dp[i][j + 1]) { push("del", a[i]); i++; }
-    else { push("ins", b[j]); j++; }
-  }
-  while (i < n) { push("del", a[i++]); }
-  while (j < m) { push("ins", b[j++]); }
-  return out;
-}
+export { diffTokens } from "./words";
 
 export interface RedlineMeta {
   author?: string;
@@ -59,10 +28,12 @@ export function redlineRuns(oldText: string, newText: string, meta: RedlineMeta 
 }
 
 /**
- * Replace a paragraph's content with the redlined diff of its current text vs `newText`. The diff
- * runs inherit the paragraph's first run formatting. Pair with serialize.patchParagraph to write it.
+ * Replace a paragraph's text with the redlined diff of its current text vs `newText`. What stays keeps its
+ * formatting, and new text takes that of the text it stands beside. Pair with serialize.patchParagraph to write it.
+ * A paragraph with links or pictures becomes one run in the formatting of its first.
  */
 export function redlineParagraph(p: Paragraph, newText: string, meta: RedlineMeta = {}): Paragraph {
+  if (isEditable(p)) return withTypedRuns(p, retyped(p, newText), meta);
   const firstRun = p.children.find((n): n is Run => n.type === "run");
   return { ...p, children: redlineRuns(paragraphText(p), newText, meta, firstRun ? firstRun.rPr : {}) };
 }
