@@ -156,7 +156,7 @@ function formatOne(value: number, numFmt: string): string {
  * level k. For a bullet level the marker is the literal lvlText glyph; otherwise each "%N" in the
  * template is replaced by counters[N-1] formatted with level N-1's own numFmt.
  */
-export function formatMarker(numbering: Numbering, numId: number, ilvl: number, counters: number[]): string {
+export function formatMarker(numbering: Numbering, numId: number, ilvl: number, counters: (number | undefined)[]): string {
   const level = getLevel(numbering, numId, ilvl);
   if (!level) return "";
   if (level.isBullet) return level.lvlText;

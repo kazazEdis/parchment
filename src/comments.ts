@@ -3,10 +3,10 @@
 // module parses the comment definitions and locates the commented text in the body — enough to
 // render a comments panel + highlight the ranges. (Threading/people live in commentsExtended.xml /
 // people.xml; authoring + the 4-file write linkage is the next step.)
-import { findElement, findElements, getAttr, unescapeXml, escapeXmlAttr, escapeXmlText } from "./xml";
-import type { Paragraph, Run } from "./model";
-import { formatRange } from "./edit";
-import { emitRun, emitParagraphProps } from "./serialize";
+import { appendInside, findElement, findElements, getAttr, unescapeXml, escapeXmlAttr, escapeXmlText } from "./xml";
+import type { Inline, Paragraph } from "./model";
+import { markRange } from "./edit";
+import { patchParagraph } from "./serialize";
 
 export interface CommentDef {
   id: string;
@@ -58,48 +58,35 @@ export function addComment(commentsXml: string | undefined, def: CommentDef): st
   if (!commentsXml || !root) {
     return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:comments ${W_NS}>${commentXml}</w:comments>`;
   }
-  return commentsXml.slice(0, root.innerEnd) + commentXml + commentsXml.slice(root.innerEnd);
+  return appendInside(commentsXml, root, commentXml);
 }
+
+const marks = (id: string): [start: Inline, end: Inline, reference: Inline] => {
+  const at = `w:id="${escapeXmlAttr(id)}"`;
+  return [
+    { type: "raw", xml: `<w:commentRangeStart ${at}/>` },
+    { type: "raw", xml: `<w:commentRangeEnd ${at}/>` },
+    { type: "raw", xml: `<w:r><w:commentReference ${at}/></w:r>` },
+  ];
+};
 
 /**
  * Wrap a whole paragraph's content in document.xml with a comment range (commentRangeStart/End +
- * commentReference) for comment `id`. Returns the new document.xml. (Whole-paragraph anchoring in v1;
- * sub-paragraph ranges would split runs at the offsets, like edit.spliceRunRange.)
+ * commentReference) for comment `id`. Returns the new document.xml.
  */
 export function wrapParagraphComment(documentXml: string, paragraph: Paragraph, id: string): string {
-  const outer = documentXml.slice(paragraph.source.start, paragraph.source.end);
-  const pEl = findElement(outer, "w:p");
-  if (!pEl) return documentXml;
-  const inner = outer.slice(pEl.innerStart, pEl.innerEnd);
-  const pPr = findElement(inner, "w:pPr");
-  const at = pPr ? pPr.outerEnd : 0; // after pPr (or at content start)
-  const startMark = `<w:commentRangeStart w:id="${escapeXmlAttr(id)}"/>`;
-  const endMark = `<w:commentRangeEnd w:id="${escapeXmlAttr(id)}"/><w:r><w:commentReference w:id="${escapeXmlAttr(id)}"/></w:r>`;
-  const newInner = inner.slice(0, at) + startMark + inner.slice(at) + endMark;
-  const newOuter = outer.slice(0, pEl.innerStart) + newInner + outer.slice(pEl.innerEnd);
-  return documentXml.slice(0, paragraph.source.start) + newOuter + documentXml.slice(paragraph.source.end);
+  const [start, ...end] = marks(id);
+  return patchParagraph(documentXml, { ...paragraph, children: [start, ...paragraph.children, ...end] });
 }
 
 /**
- * Anchor a comment on a sub-paragraph character range [start, end). Splits the runs at the range
- * boundaries (via formatRange) and inserts commentRangeStart/End + reference at those boundaries.
- * Falls back to whole-paragraph wrapping for non-run-only paragraphs or a full/empty range.
+ * Anchor a comment on a sub-paragraph character range [start, end). Falls back to the whole paragraph
+ * for one with links or pictures, or for an empty range.
  */
 export function wrapCommentRange(documentXml: string, paragraph: Paragraph, start: number, end: number, id: string): string {
-  if (start >= end || !paragraph.children.every((n) => n.type === "run")) return wrapParagraphComment(documentXml, paragraph, id);
-  const runs = (formatRange(paragraph, start, end, {}).children as Run[]); // split at start + end
-  const startMark = `<w:commentRangeStart w:id="${escapeXmlAttr(id)}"/>`;
-  const endMark = `<w:commentRangeEnd w:id="${escapeXmlAttr(id)}"/><w:r><w:commentReference w:id="${escapeXmlAttr(id)}"/></w:r>`;
-  const parts: string[] = [];
-  let offset = 0;
-  for (const r of runs) {
-    if (offset === start) parts.push(startMark);
-    parts.push(emitRun(r));
-    offset += r.text.length;
-    if (offset === end) parts.push(endMark);
-  }
-  const newOuter = `<w:p>${emitParagraphProps(paragraph.pPr)}${parts.join("")}</w:p>`;
-  return documentXml.slice(0, paragraph.source.start) + newOuter + documentXml.slice(paragraph.source.end);
+  const [open, ...close] = marks(id);
+  const marked = start < end ? markRange(paragraph, start, end, [open], close) : null;
+  return marked ? patchParagraph(documentXml, marked) : wrapParagraphComment(documentXml, paragraph, id);
 }
 
 /** For each comment id, the body text it annotates (between w:commentRangeStart/End). */

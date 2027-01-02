@@ -2,7 +2,7 @@
 // comments, headers) make a valid package on download. Small, shared by imageInsert / hyperlink /
 // comment authoring.
 import { type DocxPackage, getPartText, setPartText } from "./opc";
-import { findElement, findElements, getAttr, escapeXmlAttr } from "./xml";
+import { appendInside, findElement, findElements, getAttr, escapeXmlAttr } from "./xml";
 
 const RELS_NS = 'xmlns="http://schemas.openxmlformats.org/package/2006/relationships"';
 const CT_NS = 'xmlns="http://schemas.openxmlformats.org/package/2006/content-types"';
@@ -28,10 +28,16 @@ export function addRelationship(pkg: DocxPackage, relsPath: string, type: string
   if (!rels || !root) {
     rels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships ${RELS_NS}>${rel}</Relationships>`;
   } else {
-    rels = rels.slice(0, root.innerEnd) + rel + rels.slice(root.innerEnd);
+    rels = appendInside(rels, root, rel);
   }
   setPartText(pkg, relsPath, rels);
   return id;
+}
+
+/** Add the Relationship unless one of this type is there already (a document has one part of comments). */
+export function ensureRelationship(pkg: DocxPackage, relsPath: string, type: string, target: string): void {
+  const there = findElements(getPartText(pkg, relsPath) ?? "", "Relationship").some((r) => getAttr(r.openTag, "Type") === type);
+  if (!there) addRelationship(pkg, relsPath, type, target);
 }
 
 /** Ensure [Content_Types].xml has a Default for `ext` (e.g. png → image/png). */
@@ -46,7 +52,7 @@ export function ensureDefaultContentType(pkg: DocxPackage, ext: string, contentT
   if (!root) {
     setPartText(pkg, "[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types ${CT_NS}>${def}</Types>`);
   } else {
-    setPartText(pkg, "[Content_Types].xml", ct.slice(0, root.innerStart) + def + ct.slice(root.innerStart));
+    setPartText(pkg, "[Content_Types].xml", appendInside(ct, root, def));
   }
 }
 
@@ -59,5 +65,5 @@ export function ensureOverrideContentType(pkg: DocxPackage, partName: string, co
   }
   const root = findElement(ct, "Types");
   const ov = `<Override PartName="${escapeXmlAttr(partName)}" ContentType="${escapeXmlAttr(contentType)}"/>`;
-  if (root) setPartText(pkg, "[Content_Types].xml", ct.slice(0, root.innerEnd) + ov + ct.slice(root.innerEnd));
+  if (root) setPartText(pkg, "[Content_Types].xml", appendInside(ct, root, ov));
 }

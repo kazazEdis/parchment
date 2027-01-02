@@ -8,7 +8,7 @@
 // Read-only for now: tracked insertions (w:ins) are unwrapped (accepted), tracked deletions (w:del)
 // and range markers (bookmarks, comments) are dropped from the read model — they become first-class
 // when the track-changes / comments features land.
-import { childElements, findElement, getAttr, localName, unescapeXml, type ElementSpan } from "./xml";
+import { childElements, childNamed, findElement, getAttr, localName, unescapeXml, type ElementSpan } from "./xml";
 import { type ParagraphProps, type RunProps, parseParagraphProps, parseRunProps } from "./props";
 import { parseMeasure } from "./units";
 
@@ -23,18 +23,22 @@ export interface TrackChange {
   id?: string;
   author?: string;
   date?: string;
+  /** The change around this one: text that one person proposed and another deleted. */
+  within?: TrackChange;
 }
 
 export interface Run {
   type: "run";
   rPr: RunProps;
-  /** Run text; tabs become "\t", line/page breaks and carriage returns become "\n". */
+  /** Run text; tabs become "\t", line breaks and carriage returns "\n", page breaks "\f", column breaks "\v". */
   text: string;
   /** Present when this run sits inside a tracked insertion/deletion (w:ins/w:del). */
   track?: TrackChange;
   /** This run is the result of a PAGE/NUMPAGES field — the paginated view substitutes the live
    *  current-page / total-page number per page (the parsed `text` is the stale cached value). */
   field?: "PAGE" | "NUMPAGES";
+  /** Stands in for a field whose value the file does not hold. Shown, never written. */
+  placeholder?: boolean;
 }
 
 export interface Drawing {
@@ -54,6 +58,9 @@ export interface Drawing {
   /** a:srcRect — fraction (0..1) cropped off each edge of the source image before it's scaled into
    *  the extent box. Word uses this to show only a sub-region (e.g. a logo cut from a screenshot). */
   crop?: { l: number; t: number; r: number; b: number };
+  /** The run it was read from, for the writer. */
+  xml?: string;
+  track?: TrackChange;
 }
 
 export interface Hyperlink {
@@ -62,6 +69,8 @@ export interface Hyperlink {
   rId?: string;
   /** …internal bookmark anchor (w:anchor). */
   anchor?: string;
+  /** The open tag as written, with attributes that aren't modelled (tooltip, history). */
+  openTag?: string;
   children: Inline[];
 }
 
@@ -69,20 +78,38 @@ export interface Hyperlink {
 export interface FootnoteRef {
   type: "footnoteRef";
   id: string;
+  /** The run it was read from, for the writer. */
+  xml?: string;
+  track?: TrackChange;
 }
 
 /** An Office Math (OMML) region; the original m:oMath XML is kept verbatim (render-only). */
 export interface MathInline {
   type: "math";
   omml: string;
+  track?: TrackChange;
 }
 
-export type Inline = Run | Drawing | Hyperlink | FootnoteRef | MathInline;
+/**
+ * What the model does not carry, kept as written so that an edited paragraph does not lose it: bookmarks, comment
+ * anchors, field codes, symbols, older pictures. Not shown, and no character in the paragraph's text.
+ * A content control or field is two of them around its content: `edge` says which half this is.
+ */
+export interface RawInline {
+  type: "raw";
+  xml: string;
+  edge?: "open" | "close";
+  track?: TrackChange;
+}
+
+export type Inline = Run | Drawing | Hyperlink | FootnoteRef | MathInline | RawInline;
 
 export interface Paragraph {
   type: "paragraph";
   pPr: ParagraphProps;
   children: Inline[];
+  /** The open tag as written, where it has attributes. */
+  openTag?: string;
   source: SourceSpan;
 }
 
@@ -115,6 +142,8 @@ export interface TableCell {
 export interface TableRow {
   cells: TableCell[];
   isHeader: boolean;
+  /** Grid columns left empty before the first cell (w:gridBefore). */
+  gridBefore?: number;
   source: SourceSpan;
 }
 
@@ -164,28 +193,23 @@ export function parseContainer(xml: string, rootName: string): Block[] {
 
 function parseBlocks(xml: string, from: number, to: number): Block[] {
   const out: Block[] = [];
-  for (const el of childElements(xml, from, to)) {
+  for (const el of unwrapped(xml, from, to)) {
     const ln = localName(el.name);
     if (ln === "p") out.push(parseParagraph(xml, el));
     else if (ln === "tbl") out.push(parseTable(xml, el));
-    else if (ln === "sdt") {
-      // Block-level structured-document-tag (content control): unwrap its w:sdtContent and parse
-      // the blocks inside (Word commonly wraps a header/footer's content in one).
-      const content = findElement(xml, "w:sdtContent", { from: el.innerStart, to: el.innerEnd });
-      if (content) for (const b of parseBlocks(xml, content.innerStart, content.innerEnd)) out.push(b);
-    }
     // sectPr (handled separately), bookmarkStart/End → skipped in v1
   }
   return out;
 }
 
 function parseParagraph(xml: string, el: ElementSpan): Paragraph {
-  const pPrEl = findElement(xml, "w:pPr", { from: el.innerStart, to: el.innerEnd });
+  const pPrEl = childNamed(xml, "w:pPr", el.innerStart, el.innerEnd);
   const pPr = pPrEl ? parseParagraphProps(inner(xml, pPrEl)) : {};
   return {
     type: "paragraph",
     pPr,
     children: parseInlines(xml, el.innerStart, el.innerEnd),
+    ...(/\s/.test(el.openTag) ? { openTag: el.openTag.replace(/\s*\/?>$/, ">") } : {}),
     source: { start: el.outerStart, end: el.outerEnd },
   };
 }
@@ -199,89 +223,106 @@ function fieldKind(instr: string): "PAGE" | "NUMPAGES" | undefined {
   return /NUMPAGES/i.test(instr) ? "NUMPAGES" : /\bPAGE\b/i.test(instr) ? "PAGE" : undefined;
 }
 
+// Complex-field state (spans sibling runs): begin → instrText → separate → RESULT runs → end.
+interface FieldState {
+  instr: string | null;   // accumulated instruction while inside a field, else null
+  start: number;          // where the field's own inlines begin
+  inResult: boolean;      // true between `separate` and `end` (the displayed value)
+}
+
+// Word works these out again by itself.
+const NOT_KEPT = new Set(["pPr", "proofErr"]);
+
 function parseInlines(xml: string, from: number, to: number, track?: TrackChange): Inline[] {
   const out: Inline[] = [];
-  // Complex-field state (spans sibling runs): begin → instrText → separate → RESULT runs → end.
-  let fldInstr: string | null = null;   // accumulated instruction while inside a field, else null
-  let fldStart = 0;                     // where the field's own inlines begin in `out`
-  let fldInResult = false;              // true between `separate` and `end` (the displayed value)
+  const field: FieldState = { instr: null, start: 0, inResult: false };
+  const raw = (start: number, end: number, edge?: RawInline["edge"]): void => {
+    out.push({ type: "raw", xml: xml.slice(start, end), ...(edge ? { edge } : {}) });
+  };
   for (const el of childElements(xml, from, to)) {
     const ln = localName(el.name);
-    if (ln === "r") {
-      const runXml = inner(xml, el);
-      const fc = findElement(runXml, "w:fldChar");
-      if (fc) {
-        const t = getAttr(fc.openTag, "w:fldCharType");
-        if (t === "begin") { fldInstr = ""; fldInResult = false; fldStart = out.length; }
-        else if (t === "separate") fldInResult = true;
-        else if (t === "end") {
-          // A file that was never opened in Word has no cached value (the `docx` library writes none).
-          // Word works the number out, so stand in a run that the paginated view can fill.
-          const kind = fieldKind(fldInstr ?? "");
-          const hasResult = out.slice(fldStart).some((r) => r.type === "run" && r.field);
-          if (kind && !hasResult) out.push({ type: "run", rPr: runPropsOf(xml, el), text: "1", field: kind, ...(track ? { track } : {}) });
-          fldInstr = null; fldInResult = false;
-        }
-        continue; // field-control run has no rendered text
-      }
-      const instr = findElement(runXml, "w:instrText");
-      if (instr && fldInstr !== null) { fldInstr += inner(runXml, instr); continue; }
-      const before = out.length;
-      parseRunInto(xml, el, out, track);
-      const kind = fldInResult && fldInstr ? fieldKind(fldInstr) : undefined;
-      if (kind) for (let i = before; i < out.length; i++) { const r = out[i]; if (r.type === "run") r.field = kind; }
-    }
+    if (ln === "r") parseRunInto(xml, el, out, field, track);
     else if (ln === "hyperlink") {
       out.push({
         type: "hyperlink",
         rId: getAttr(el.openTag, "r:id"),
         anchor: getAttr(el.openTag, "w:anchor"),
+        openTag: el.openTag,
         children: parseInlines(xml, el.innerStart, el.innerEnd, track),
       });
     } else if (ln === "ins" || ln === "del") {
       // Tracked change: tag the contained runs with the revision metadata.
-      for (const c of parseInlines(xml, el.innerStart, el.innerEnd, trackOf(el, ln))) out.push(c);
-    } else if (ln === "smartTag" || ln === "sdt" || ln === "fldSimple") {
-      // Unwrap wrappers + simple fields → their cached result runs render as content. A simple
+      for (const c of parseInlines(xml, el.innerStart, el.innerEnd, { ...trackOf(el, ln), ...(track ? { within: track } : {}) })) out.push(c);
+    } else if (!el.selfClosing && (ln === "smartTag" || ln === "sdt" || ln === "fldSimple")) {
+      // Unwrap wrappers + simple fields → their runs render as content, between the wrapper's two halves. A simple
       // PAGE/NUMPAGES field tags its result runs so the paginated view substitutes live numbers.
-      const kids = parseInlines(xml, el.innerStart, el.innerEnd, track);
+      const content = ln === "sdt" ? childNamed(xml, "w:sdtContent", el.innerStart, el.innerEnd) : el;
+      if (!content || content.selfClosing) { raw(el.outerStart, el.outerEnd); continue; }
+      const kids = parseInlines(xml, content.innerStart, content.innerEnd, track);
       const fk = ln === "fldSimple" ? fieldKind(getAttr(el.openTag, "w:instr") ?? "") : undefined;
       if (fk) for (const c of kids) if (c.type === "run") c.field = fk;
+      raw(el.outerStart, content.innerStart, "open");
       for (const c of kids) out.push(c);
+      raw(content.innerEnd, el.outerEnd, "close");
     } else if (ln === "oMath") {
-      out.push({ type: "math", omml: xml.slice(el.outerStart, el.outerEnd) });
-    }
-    // pPr, bookmark*, commentRange*, proofErr → skipped in the v1 read model
+      out.push({ type: "math", omml: xml.slice(el.outerStart, el.outerEnd), ...(track ? { track } : {}) });
+    } else if (!NOT_KEPT.has(ln)) raw(el.outerStart, el.outerEnd);
   }
   return out;
 }
 
-function runPropsOf(xml: string, el: ElementSpan): RunProps {
-  const rPr = findElement(xml, "w:rPr", { from: el.innerStart, to: el.innerEnd });
-  return rPr ? parseRunProps(inner(xml, rPr)) : {};
-}
+const BREAKS: Record<string, string> = { page: "\f", column: "\v" };
+const CHARACTERS: Record<string, string> = { tab: "\t", cr: "\n", noBreakHyphen: "\u2011", softHyphen: "\u00AD" };
 
-function parseRunInto(xml: string, el: ElementSpan, out: Inline[], track?: TrackChange): void {
-  const rPr = runPropsOf(xml, el);
+function parseRunInto(xml: string, el: ElementSpan, out: Inline[], field: FieldState, track?: TrackChange): void {
+  const rPrEl = childNamed(xml, "w:rPr", el.innerStart, el.innerEnd);
+  const rPr = rPrEl ? parseRunProps(inner(xml, rPrEl)) : {};
+  const rPrXml = rPrEl ? xml.slice(rPrEl.outerStart, rPrEl.outerEnd) : "";
+  const tracked = track ? { track } : {};
+  const runWith = (c: ElementSpan): string => `<w:r>${rPrXml}${xml.slice(c.outerStart, c.outerEnd)}</w:r>`;
+  const before = out.length;
   let buf = "";
   const flush = (): void => {
-    if (buf) {
-      const run: Run = { type: "run", rPr, text: buf };
-      if (track) run.track = track;
-      out.push(run);
-      buf = "";
-    }
+    const kind = field.inResult && field.instr ? fieldKind(field.instr) : undefined;
+    if (buf) out.push({ type: "run", rPr, text: buf, ...tracked, ...(kind ? { field: kind } : {}) });
+    buf = "";
+  };
+  const raw = (c: ElementSpan, edge?: RawInline["edge"]): void => {
+    flush();
+    out.push({ type: "raw", xml: runWith(c), ...(edge ? { edge } : {}), ...tracked });
   };
   for (const c of childElements(xml, el.innerStart, el.innerEnd)) {
     const ln = localName(c.name);
     if (ln === "t" || ln === "delText") buf += unescapeXml(inner(xml, c)); // delText: deleted run's text
-    else if (ln === "tab") buf += "\t";
-    else if (ln === "cr" || ln === "br") buf += "\n";
-    else if (ln === "drawing") { flush(); out.push(parseDrawing(xml, c)); }
-    else if (ln === "footnoteReference") { flush(); out.push({ type: "footnoteRef", id: getAttr(c.openTag, "w:id") ?? "" }); }
-    // rPr, sym, noBreakHyphen, fldChar/instrText → skipped in v1
+    else if (ln === "br" && getAttr(c.openTag, "w:clear")) raw(c); // beside a floating picture
+    else if (ln === "br") buf += BREAKS[getAttr(c.openTag, "w:type") ?? ""] ?? "\n";
+    else if (CHARACTERS[ln]) buf += CHARACTERS[ln];
+    else if (ln === "drawing") { flush(); out.push({ ...parseDrawing(xml, c), xml: runWith(c), ...tracked }); }
+    else if (ln === "footnoteReference") { flush(); out.push({ type: "footnoteRef", id: getAttr(c.openTag, "w:id") ?? "", xml: runWith(c), ...tracked }); }
+    else if (ln === "fldChar") {
+      const type = getAttr(c.openTag, "w:fldCharType");
+      if (type === "begin") {
+        raw(c, "open");
+        Object.assign(field, { instr: "", inResult: false, start: out.length });
+      } else if (type === "separate") { raw(c); field.inResult = true; }
+      else {
+        flush();
+        // A file that was never opened in Word has no cached value (the `docx` library writes none).
+        // Word works the number out, so stand in a run that the paginated view can fill.
+        const kind = fieldKind(field.instr ?? "");
+        const hasResult = out.slice(field.start).some((r) => r.type === "run" && r.field);
+        if (kind && !hasResult) out.push({ type: "run", rPr, text: "1", field: kind, placeholder: true, ...tracked });
+        raw(c, "close");
+        Object.assign(field, { instr: null, inResult: false });
+      }
+    } else if (ln === "instrText") {
+      if (field.instr !== null) field.instr += inner(xml, c);
+      raw(c);
+    } else if (ln !== "rPr" && ln !== "lastRenderedPageBreak") raw(c);
   }
   flush();
+  // An empty run says how text typed there is to look.
+  if (out.length === before && rPrEl) out.push({ type: "run", rPr, text: "", ...tracked });
 }
 
 // a:srcRect l/t/r/b are ST_Percentage (100000 = 100%) cropped off each edge. Returns fractions, or
@@ -360,9 +401,18 @@ function parseCellMargins(xml: string, prEl: ElementSpan, container: "w:tcMar" |
   return Object.keys(margins).length ? margins : undefined;
 }
 
+/** The direct children, with those inside a content control in its place. */
+function unwrapped(xml: string, from: number, to: number): ElementSpan[] {
+  return childElements(xml, from, to).flatMap((el) => {
+    if (localName(el.name) !== "sdt") return [el];
+    const content = childNamed(xml, "w:sdtContent", el.innerStart, el.innerEnd);
+    return content ? unwrapped(xml, content.innerStart, content.innerEnd) : [];
+  });
+}
+
 function parseTable(xml: string, el: ElementSpan): Table {
   const grid: number[] = [];
-  const gridEl = findElement(xml, "w:tblGrid", { from: el.innerStart, to: el.innerEnd });
+  const gridEl = childNamed(xml, "w:tblGrid", el.innerStart, el.innerEnd);
   if (gridEl) {
     for (const gc of childElements(xml, gridEl.innerStart, gridEl.innerEnd)) {
       if (localName(gc.name) === "gridCol") grid.push(parseMeasure(getAttr(gc.openTag, "w:w")));
@@ -373,7 +423,7 @@ function parseTable(xml: string, el: ElementSpan): Table {
   let borders: Borders | undefined;
   let styleId: string | undefined;
   let cellMargins: CellMargins | undefined;
-  const tblPr = findElement(xml, "w:tblPr", { from: el.innerStart, to: el.innerEnd });
+  const tblPr = childNamed(xml, "w:tblPr", el.innerStart, el.innerEnd);
   if (tblPr) {
     borders = parseBorders(xml, tblPr, "w:tblBorders");
     cellMargins = parseCellMargins(xml, tblPr, "w:tblCellMar");
@@ -381,25 +431,27 @@ function parseTable(xml: string, el: ElementSpan): Table {
     if (ts) styleId = getAttr(ts.openTag, "w:val") ?? undefined;
   }
   const rows: TableRow[] = [];
-  for (const tr of childElements(xml, el.innerStart, el.innerEnd)) {
+  for (const tr of unwrapped(xml, el.innerStart, el.innerEnd)) {
     if (localName(tr.name) === "tr") rows.push(parseRow(xml, tr));
   }
   return { type: "table", grid, rows, borders, styleId, cellMargins, source: { start: el.outerStart, end: el.outerEnd } };
 }
 
 function parseRow(xml: string, el: ElementSpan): TableRow {
-  const trPr = findElement(xml, "w:trPr", { from: el.innerStart, to: el.innerEnd });
+  const trPr = childNamed(xml, "w:trPr", el.innerStart, el.innerEnd);
   const isHeader = trPr ? findElement(xml, "w:tblHeader", { from: trPr.innerStart, to: trPr.innerEnd }) !== undefined : false;
   const cells: TableCell[] = [];
-  for (const tc of childElements(xml, el.innerStart, el.innerEnd)) {
+  for (const tc of unwrapped(xml, el.innerStart, el.innerEnd)) {
     if (localName(tc.name) === "tc") cells.push(parseCell(xml, tc));
   }
-  return { cells, isHeader, source: { start: el.outerStart, end: el.outerEnd } };
+  const gb = trPr && findElement(xml, "w:gridBefore", { from: trPr.innerStart, to: trPr.innerEnd });
+  const gridBefore = gb ? parseMeasure(getAttr(gb.openTag, "w:val")) : 0;
+  return { cells, isHeader, ...(gridBefore ? { gridBefore } : {}), source: { start: el.outerStart, end: el.outerEnd } };
 }
 
 function parseCell(xml: string, el: ElementSpan): TableCell {
   const props: TableCellProps = {};
-  const tcPr = findElement(xml, "w:tcPr", { from: el.innerStart, to: el.innerEnd });
+  const tcPr = childNamed(xml, "w:tcPr", el.innerStart, el.innerEnd);
   if (tcPr) {
     const gs = findElement(xml, "w:gridSpan", { from: tcPr.innerStart, to: tcPr.innerEnd });
     if (gs) props.gridSpan = parseMeasure(getAttr(gs.openTag, "w:val"), 1);
@@ -412,7 +464,7 @@ function parseCell(xml: string, el: ElementSpan): TableCell {
     const shd = findElement(xml, "w:shd", { from: tcPr.innerStart, to: tcPr.innerEnd });
     if (shd) {
       const fill = getAttr(shd.openTag, "w:fill");
-      if (fill && fill.toLowerCase() !== "auto" && !/^0*$/.test(fill)) props.shd = fill;
+      if (fill && fill.toLowerCase() !== "auto" && /^[0-9a-f]{6}$/i.test(fill)) props.shd = fill;
     }
     const va = findElement(xml, "w:vAlign", { from: tcPr.innerStart, to: tcPr.innerEnd });
     if (va) {

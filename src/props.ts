@@ -3,7 +3,7 @@
 // properties; unmodelled ones survive via preserve-and-patch (the original XML is kept verbatim and
 // only edited nodes are rewritten). A property left `undefined` means "not specified at this level"
 // — the cascade inherits it; an explicit value (including `false` / "none") overrides the parent.
-import { findElement, getAttr } from "./xml";
+import { childMap, getAttr, type ElementSpan } from "./xml";
 import { halfPointsToPoints, parseMeasure } from "./units";
 
 export interface Fonts {
@@ -38,6 +38,8 @@ export interface RunProps {
   vertAlign?: "superscript" | "subscript" | "baseline";
   /** Character-style reference (w:rStyle). */
   styleId?: string;
+  /** The w:rPr content these were read from. The writer keeps what of it was not changed (emitRunProps). */
+  raw?: string;
 }
 
 export interface Indent {
@@ -70,7 +72,11 @@ export interface ParagraphProps {
   shading?: string;
   /** Run properties of the paragraph mark itself (w:pPr/w:rPr) — affects empty-paragraph height. */
   markRunProps?: RunProps;
+  /** The w:pPr content these were read from, with what isn't modelled: tab stops, borders, a section break. */
+  raw?: string;
 }
+
+type Children = Map<string, ElementSpan>;
 
 // ── OOXML on/off type ───────────────────────────────────────────────────────────────────────────
 // A toggle element with no @w:val means "on". val in {0,false,off} means "off".
@@ -80,40 +86,41 @@ function onOff(val: string | undefined): boolean {
 }
 
 /** Read a toggle child (w:b, w:i, …): undefined if absent, else its on/off boolean. */
-function toggle(inner: string, tag: string): boolean | undefined {
-  const el = findElement(inner, tag);
+function toggle(inner: Children, tag: string): boolean | undefined {
+  const el = inner.get(tag);
   if (!el) return undefined;
   return onOff(getAttr(el.openTag, "w:val"));
 }
 
 /** Read a child element's w:val attribute (string), undefined if the element is absent. */
-function val(inner: string, tag: string): string | undefined {
-  const el = findElement(inner, tag);
+function val(inner: Children, tag: string): string | undefined {
+  const el = inner.get(tag);
   return el ? getAttr(el.openTag, "w:val") : undefined;
 }
 
 /** Parse the inner XML of a `w:rPr` element into typed run properties. */
-export function parseRunProps(inner: string): RunProps {
-  const p: RunProps = {};
+export function parseRunProps(raw: string): RunProps {
+  const inner = childMap(raw);
+  const p: RunProps = raw ? { raw } : {};
   const bold = toggle(inner, "w:b"); if (bold !== undefined) p.bold = bold;
   const italic = toggle(inner, "w:i"); if (italic !== undefined) p.italic = italic;
   const strike = toggle(inner, "w:strike"); if (strike !== undefined) p.strike = strike;
   const caps = toggle(inner, "w:caps"); if (caps !== undefined) p.caps = caps;
   const smallCaps = toggle(inner, "w:smallCaps"); if (smallCaps !== undefined) p.smallCaps = smallCaps;
 
-  const u = findElement(inner, "w:u");
+  const u = inner.get("w:u");
   if (u) p.underline = getAttr(u.openTag, "w:val") ?? "single";
 
   const color = val(inner, "w:color"); if (color !== undefined) p.color = color;
   const highlight = val(inner, "w:highlight"); if (highlight !== undefined) p.highlight = highlight;
 
-  const sz = findElement(inner, "w:sz");
+  const sz = inner.get("w:sz");
   if (sz) {
     const hp = parseMeasure(getAttr(sz.openTag, "w:val"), NaN);
     if (Number.isFinite(hp)) p.fontSize = halfPointsToPoints(hp);
   }
 
-  const rFonts = findElement(inner, "w:rFonts");
+  const rFonts = inner.get("w:rFonts");
   if (rFonts) {
     const fonts: Fonts = {};
     const ascii = getAttr(rFonts.openTag, "w:ascii"); if (ascii) fonts.ascii = ascii;
@@ -128,7 +135,7 @@ export function parseRunProps(inner: string): RunProps {
   const va = val(inner, "w:vertAlign");
   if (va === "superscript" || va === "subscript" || va === "baseline") p.vertAlign = va;
 
-  const shd = findElement(inner, "w:shd");
+  const shd = inner.get("w:shd");
   if (shd) { const fill = getAttr(shd.openTag, "w:fill"); if (fill) p.shading = fill; }
 
   const styleId = val(inner, "w:rStyle"); if (styleId !== undefined) p.styleId = styleId;
@@ -136,8 +143,9 @@ export function parseRunProps(inner: string): RunProps {
 }
 
 /** Parse the inner XML of a `w:pPr` element into typed paragraph properties. */
-export function parseParagraphProps(inner: string): ParagraphProps {
-  const p: ParagraphProps = {};
+export function parseParagraphProps(raw: string): ParagraphProps {
+  const inner = childMap(raw);
+  const p: ParagraphProps = raw ? { raw } : {};
 
   const styleId = val(inner, "w:pStyle"); if (styleId !== undefined) p.styleId = styleId;
 
@@ -145,7 +153,7 @@ export function parseParagraphProps(inner: string): ParagraphProps {
   if (jc === "left" || jc === "right" || jc === "center" || jc === "both" ||
       jc === "distribute" || jc === "start" || jc === "end") p.alignment = jc;
 
-  const ind = findElement(inner, "w:ind");
+  const ind = inner.get("w:ind");
   if (ind) {
     const indent: Indent = {};
     const left = getAttr(ind.openTag, "w:left") ?? getAttr(ind.openTag, "w:start");
@@ -159,7 +167,7 @@ export function parseParagraphProps(inner: string): ParagraphProps {
     if (Object.keys(indent).length) p.indent = indent;
   }
 
-  const sp = findElement(inner, "w:spacing");
+  const sp = inner.get("w:spacing");
   if (sp) {
     const spacing: Spacing = {};
     const before = getAttr(sp.openTag, "w:before");
@@ -173,9 +181,9 @@ export function parseParagraphProps(inner: string): ParagraphProps {
     if (Object.keys(spacing).length) p.spacing = spacing;
   }
 
-  const numPr = findElement(inner, "w:numPr");
+  const numPr = inner.get("w:numPr");
   if (numPr) {
-    const body = inner.slice(numPr.innerStart, numPr.innerEnd);
+    const body = childMap(raw.slice(numPr.innerStart, numPr.innerEnd));
     const numId = val(body, "w:numId");
     const ilvl = val(body, "w:ilvl");
     if (numId !== undefined) {
@@ -190,12 +198,12 @@ export function parseParagraphProps(inner: string): ParagraphProps {
   const keepLines = toggle(inner, "w:keepLines"); if (keepLines !== undefined) p.keepLines = keepLines;
   const pageBreakBefore = toggle(inner, "w:pageBreakBefore"); if (pageBreakBefore !== undefined) p.pageBreakBefore = pageBreakBefore;
 
-  const shd = findElement(inner, "w:shd");
+  const shd = inner.get("w:shd");
   if (shd) { const fill = getAttr(shd.openTag, "w:fill"); if (fill) p.shading = fill; }
 
   // The paragraph mark's own run props (w:pPr/w:rPr) — only the FIRST rPr directly under pPr.
-  const rPr = findElement(inner, "w:rPr");
-  if (rPr) p.markRunProps = parseRunProps(inner.slice(rPr.innerStart, rPr.innerEnd));
+  const rPr = inner.get("w:rPr");
+  if (rPr) p.markRunProps = parseRunProps(raw.slice(rPr.innerStart, rPr.innerEnd));
 
   return p;
 }

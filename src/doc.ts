@@ -6,12 +6,13 @@
 // accept/reject run server-side with no browser, no ProseMirror, no AGPL — and `replaceText` is
 // run-split aware (§edit.replaceInParagraph), which naive editors get wrong.
 import { type DocxPackage, readDocx, writeDocx, docxToBlob, getPartText, setPartText } from "./opc";
-import { parseDocument, documentText, type DocumentModel, type Block, type Paragraph, type Run, type Inline } from "./model";
+import { parseDocument, documentText, type DocumentModel, type Block, type Paragraph } from "./model";
 import { parseStyles, type StyleSheet } from "./styles";
 import { parseNumbering, type Numbering } from "./numbering";
 import { patchAll, emitParagraph } from "./serialize";
-import { replaceInParagraph, acceptChanges, rejectChanges } from "./edit";
+import { replaceInParagraph, acceptChanges, rejectChanges, hasChanges } from "./edit";
 import { nextCommentId, addComment, wrapParagraphComment, wrapCommentRange } from "./comments";
+import { ensureOverrideContentType, ensureRelationship } from "./opcParts";
 
 export interface Doc {
   pkg: DocxPackage;
@@ -53,12 +54,6 @@ export function allParagraphs(model: DocumentModel): Paragraph[] {
   walk(model.body);
   return acc;
 }
-
-const hasTrackedRun = (p: Paragraph): boolean => {
-  const any = (nodes: Inline[]): boolean =>
-    nodes.some((n) => (n.type === "run" ? n.track !== undefined : n.type === "hyperlink" ? any(n.children) : false));
-  return any(p.children);
-};
 
 /** Full document text (paragraphs joined by newlines, tables flattened). */
 export function getText(doc: Doc): string {
@@ -109,39 +104,42 @@ export function transformParagraphs(doc: Doc, predicate: (p: Paragraph) => boole
   return edits.length ? withDocumentXml(doc, patchAll(doc.documentXml, edits)) : doc;
 }
 
-/** Anchor a new comment on a paragraph: wrap its range in the body + append to comments.xml. */
-export function addCommentToParagraph(doc: Doc, paragraphIndex: number, comment: { author?: string; initials?: string; text: string }): Doc {
-  const p = allParagraphs(doc.model)[paragraphIndex];
-  if (!p) return doc;
+const COMMENTS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments";
+const COMMENTS_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml";
+
+type NewComment = { author?: string; initials?: string; text: string };
+
+/** Add the comment to comments.xml, which Word finds only through a relationship and a content type, and its marks to the body. */
+function withComment(doc: Doc, comment: NewComment, mark: (id: string) => string): Doc {
   // Read the stable doc.commentsXml (NOT the mutating pkg) so this stays pure under double-invoke.
   const id = nextCommentId(doc.commentsXml);
-  const newComments = addComment(doc.commentsXml, { id, author: comment.author, initials: comment.initials, text: comment.text, date: new Date().toISOString() });
-  const newXml = wrapParagraphComment(doc.documentXml, p, id);
-  setPartText(doc.pkg, "word/comments.xml", newComments);
-  setPartText(doc.pkg, "word/document.xml", newXml);
-  return { ...doc, documentXml: newXml, commentsXml: newComments, model: parseDocument(newXml) };
+  const commentsXml = addComment(doc.commentsXml, { id, author: comment.author, initials: comment.initials, text: comment.text, date: new Date().toISOString() });
+  setPartText(doc.pkg, "word/comments.xml", commentsXml);
+  ensureRelationship(doc.pkg, "word/_rels/document.xml.rels", COMMENTS_REL, "comments.xml");
+  ensureOverrideContentType(doc.pkg, "/word/comments.xml", COMMENTS_TYPE);
+  return { ...withDocumentXml(doc, mark(id)), commentsXml };
+}
+
+/** Anchor a new comment on a paragraph: wrap its range in the body + append to comments.xml. */
+export function addCommentToParagraph(doc: Doc, paragraphIndex: number, comment: NewComment): Doc {
+  const p = allParagraphs(doc.model)[paragraphIndex];
+  return p ? withComment(doc, comment, (id) => wrapParagraphComment(doc.documentXml, p, id)) : doc;
 }
 
 /** Anchor a comment on a sub-paragraph character range [start, end). */
-export function addCommentToRange(doc: Doc, paragraphIndex: number, start: number, end: number, comment: { author?: string; initials?: string; text: string }): Doc {
+export function addCommentToRange(doc: Doc, paragraphIndex: number, start: number, end: number, comment: NewComment): Doc {
   const p = allParagraphs(doc.model)[paragraphIndex];
-  if (!p) return doc;
-  const id = nextCommentId(doc.commentsXml);
-  const newComments = addComment(doc.commentsXml, { id, author: comment.author, initials: comment.initials, text: comment.text, date: new Date().toISOString() });
-  const newXml = wrapCommentRange(doc.documentXml, p, start, end, id);
-  setPartText(doc.pkg, "word/comments.xml", newComments);
-  setPartText(doc.pkg, "word/document.xml", newXml);
-  return { ...doc, documentXml: newXml, commentsXml: newComments, model: parseDocument(newXml) };
+  return p ? withComment(doc, comment, (id) => wrapCommentRange(doc.documentXml, p, start, end, id)) : doc;
 }
 
 /** Accept every tracked change in the document. */
 export function acceptAllChanges(doc: Doc): Doc {
-  return transformParagraphs(doc, hasTrackedRun, acceptChanges);
+  return transformParagraphs(doc, hasChanges, acceptChanges);
 }
 
 /** Reject every tracked change in the document. */
 export function rejectAllChanges(doc: Doc): Doc {
-  return transformParagraphs(doc, hasTrackedRun, rejectChanges);
+  return transformParagraphs(doc, hasChanges, rejectChanges);
 }
 
 /** Serialize the document back to .docx bytes. */

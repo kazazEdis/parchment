@@ -29,6 +29,13 @@ export function relationshipTarget(pkg: DocxPackage, relId: string, relsPart = "
   return undefined;
 }
 
+/** Where a hyperlink leads, if it is safe to click: a document can also name a script (javascript:…). */
+export function linkHref(pkg: DocxPackage, link: { rId?: string; anchor?: string }, relsPart?: string): string | undefined {
+  const target = link.rId ? relationshipTarget(pkg, link.rId, relsPart)?.trim() : undefined;
+  if (target) return /^(https?:|mailto:|tel:)/i.test(target) ? target : undefined;
+  return link.anchor ? `#${link.anchor}` : undefined;
+}
+
 function bytesToBase64(bytes: Uint8Array): string {
   if (typeof Buffer !== "undefined") return Buffer.from(bytes).toString("base64");
   let bin = "";

@@ -15,11 +15,12 @@ import { effectiveParagraphProps, effectiveRunProps, markerRunProps, assignListN
 import { paragraphCss, runCss, trackCss, drawingCss } from "./cssMap";
 import { resolveTableGrid } from "./table";
 import { cellBorderStyle, cellPadding } from "./tableCss";
-import { resolveImageDataUrl, relationshipTarget } from "./images";
+import { linkHref, resolveImageDataUrl } from "./images";
 import { ommlToMathML } from "./math";
 import { twipsToPx, emuToPx } from "./units";
 import { computePageBreaks, fuseKeepNextRows } from "./paginate";
 import { ensureFontsInjected } from "./fonts";
+import { endsWithPageBreak, isFloatingOnly, lastShown, renderText } from "./inlineContent";
 
 interface Ctx {
   sheet: StyleSheet;
@@ -31,31 +32,20 @@ interface Ctx {
   tableStyleId?: string;   // style of the enclosing table → applies to cell paragraphs/runs (Word cascade)
 }
 
-const renderText = (text: string): React.ReactNode[] => {
-  const out: React.ReactNode[] = [];
-  text.split("\n").forEach((line, li) => {
-    if (li > 0) out.push(<br key={`b${li}`} />);
-    line.split("\t").forEach((seg, si) => {
-      if (si > 0) out.push(<span key={`t${li}-${si}`} style={{ display: "inline-block", width: "0.5in" }} />);
-      if (seg) out.push(<React.Fragment key={`s${li}-${si}`}>{seg}</React.Fragment>);
-    });
-  });
-  return out;
-};
-
-function Inline({ node, paraPPr, ctx }: { node: Inline; paraPPr: Paragraph["pPr"]; ctx: Ctx }): React.ReactElement | null {
+function Inline({ node, paraPPr, ctx, isLast }: { node: Inline; paraPPr: Paragraph["pPr"]; ctx: Ctx; isLast?: boolean }): React.ReactElement | null {
   if (node.type === "run") {
     const css = runCss(effectiveRunProps(ctx.sheet, ctx.numbering, paraPPr, node.rPr, ctx.tableStyleId));
     // Live page-number fields (footer): show the current/total page, not the stale cached text.
     const text = node.field && ctx.page ? String(node.field === "PAGE" ? ctx.page.num : ctx.page.total) : node.text;
-    return <span style={node.track ? { ...css, ...trackCss(node.track.type) } : css}>{renderText(text)}</span>;
+    return <span style={{ whiteSpace: "pre-wrap", ...css, ...(node.track ? trackCss(node.track.type) : {}) }}>{renderText(text, isLast)}</span>;
   }
   if (node.type === "hyperlink") {
-    const href = node.rId ? relationshipTarget(ctx.pkg, node.rId, ctx.relsPart) : node.anchor ? `#${node.anchor}` : undefined;
+    const href = linkHref(ctx.pkg, node, ctx.relsPart);
     return <a href={href} style={{ color: "#0563C1", textDecoration: "underline" }}>{node.children.map((c, i) => <Inline key={i} node={c} paraPPr={paraPPr} ctx={ctx} />)}</a>;
   }
   if (node.type === "footnoteRef") return <sup style={{ color: "#1C5742", fontSize: "0.7em" }}>{node.id}</sup>;
   if (node.type === "math") return <span dangerouslySetInnerHTML={{ __html: ommlToMathML(node.omml) }} />;
+  if (node.type === "raw") return null;
   const src = node.rEmbed ? resolveImageDataUrl(ctx.pkg, node.rEmbed, ctx.relsPart) : undefined;
   if (!src) return null;
   let img: React.ReactElement;
@@ -91,18 +81,6 @@ function hasAnchoredDrawing(p: Paragraph): boolean {
   return p.children.some((n) => n.type === "drawing" && n.anchored && (n.anchorXEmu != null || n.anchorYEmu != null));
 }
 
-// True when none of a paragraph's children contribute IN-FLOW height — every child is either an
-// anchored (floating) drawing (absolutely positioned, no line box) or a whitespace-only run (CSS
-// white-space:normal collapses a lone space to nothing → no line box). Word still reserves a line for
-// such a paragraph (the paragraph mark), so we emit a <br> to match; without it the paragraph
-// collapses to 0px and content anchored to a LATER paragraph (e.g. a header logo's badge row) rides
-// up over the earlier floating images.
-function isFloatingOnly(p: Paragraph): boolean {
-  return p.children.length > 0 && p.children.every(
-    (n) => (n.type === "drawing" && n.anchored) || (n.type === "run" && !(n.text ?? "").trim()),
-  );
-}
-
 function renderBlock(b: Block, ctx: Ctx, key: number): React.ReactElement {
   if (b.type === "paragraph") {
     const eff = effectiveParagraphProps(ctx.sheet, ctx.numbering, b.pPr, ctx.tableStyleId);
@@ -112,7 +90,7 @@ function renderBlock(b: Block, ctx: Ctx, key: number): React.ReactElement {
     const firstRun = b.children.find((n) => n.type === "run");
     const font = effectiveRunProps(ctx.sheet, ctx.numbering, b.pPr, firstRun?.rPr ?? {}, ctx.tableStyleId).fonts?.ascii;
     return (
-      <p key={key} data-page-break={eff.pageBreakBefore ? "1" : undefined} style={{ margin: 0, ...paragraphCss(eff, font), ...(hasAnchoredDrawing(b) ? { position: "relative" } : null) }}>
+      <p key={key} data-page-break={eff.pageBreakBefore ? "1" : undefined} data-break-after={endsWithPageBreak(b) ? "1" : undefined} style={{ margin: 0, ...paragraphCss(eff, font), ...(hasAnchoredDrawing(b) ? { position: "relative" } : null) }}>
         {marker !== undefined && <span style={{ ...runCss(markerRunProps(ctx.sheet, ctx.numbering, b.pPr)), marginRight: "0.4em" }}>{marker}</span>}
         {isFloatingOnly(b) ? (
           // Render only the floating drawings (absolute, no line box) + exactly ONE <br> so the
@@ -123,7 +101,7 @@ function renderBlock(b: Block, ctx: Ctx, key: number): React.ReactElement {
             <br />
           </>
         ) : b.children.length ? (
-          b.children.map((n, i) => <Inline key={i} node={n} paraPPr={b.pPr} ctx={ctx} />)
+          b.children.map((n, i) => <Inline key={i} node={n} paraPPr={b.pPr} ctx={ctx} isLast={n === lastShown(b)} />)
         ) : (
           <br />
         )}
@@ -153,7 +131,6 @@ function renderBlock(b: Block, ctx: Ctx, key: number): React.ReactElement {
       )}
       <tbody>
         {grid.map((cells, ri) => {
-          let col = 0;   // running grid column so first/last-column edges resolve to the table's outer border
           // w:keepNext on a row's paragraph → keep this row on the same page as the next (Word "keep with
           // next"). Tagged here; the paginator merges the tagged row with its successor into one atomic
           // range so a section header never gets orphaned at the foot of a page.
@@ -161,10 +138,9 @@ function renderBlock(b: Block, ctx: Ctx, key: number): React.ReactElement {
           return (
             <tr key={ri} data-keep-next={keepNext ? "1" : undefined}>{cells.map((rc, ci) => {
               const cbd = rc.cell.props.borders;   // cell w:tcBorders override the table border per side
-              const firstCol = col === 0;
-              const lastCol = col + rc.colSpan >= totalCols;
-              const borders = cellBorderStyle(tb, cbd, { firstRow: ri === 0, lastRow: ri === lastRow, firstCol, lastCol });
-              col += rc.colSpan;
+              const firstCol = rc.column === 0;
+              const lastCol = rc.column + rc.colSpan >= totalCols;
+              const borders = cellBorderStyle(tb, cbd, { firstRow: ri === 0, lastRow: ri + rc.rowSpan - 1 >= lastRow, firstCol, lastCol });
               return (
                 <td key={ci} colSpan={rc.colSpan > 1 ? rc.colSpan : undefined} rowSpan={rc.rowSpan > 1 ? rc.rowSpan : undefined}
                   style={{ ...borders, background: rc.cell.props.shd ? `#${rc.cell.props.shd}` : undefined, padding: cellPadding(b.cellMargins, rc.cell.props.margins), verticalAlign: rc.cell.props.vAlign === "center" ? "middle" : (rc.cell.props.vAlign ?? "top") }}>
@@ -284,7 +260,8 @@ export function PaginatedDocxView({ pkg, headerOverride, footerOverride }: {
     // the next page together (unless taller than a page, then computePageBreaks allows the split).
     const rowRanges = fuseKeepNextRows(rows);
     // Only paragraphs of the body itself: one inside a table is not followed.
-    const forced = [...root.querySelectorAll(":scope > [data-page-break]")].map((el) => Math.round((el.getBoundingClientRect().top - top) / scale));
+    const starts = [...root.querySelectorAll(":scope > [data-page-break], :scope > p [data-page-break], :scope > [data-break-after] + *")];
+    const forced = starts.map((el) => Math.round((el.getBoundingClientRect().top - top) / scale)).sort((a, b) => a - b);
     // How far the first-page header pokes below the normal top margin. The logo band usually fits the
     // top-margin slack, so the page-1 body is only NUDGED down by this (into the same slack) — page 1
     // keeps its full content height, matching Word (which doesn't drop a row to show the letterhead).

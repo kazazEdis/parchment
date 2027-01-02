@@ -12,7 +12,7 @@ describe("props: run properties", () => {
     const rPr = parseRunProps(
       `<w:b/><w:i w:val="false"/><w:sz w:val="24"/><w:color w:val="FF0000"/><w:u w:val="single"/><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/>`,
     );
-    expect(rPr).toEqual({
+    expect(rPr).toMatchObject({
       bold: true,
       italic: false, // explicit off
       fontSize: 12, // 24 half-points

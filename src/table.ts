@@ -5,10 +5,12 @@
 // "continue" w:tc in that column. HTML uses colSpan/rowSpan with the covered cells omitted. This
 // pure pass converts the former to the latter: continue-cells are folded into the restart cell's
 // rowSpan and dropped, so each output row lists only the cells to actually render.
-import type { Table, TableCell } from "./model";
+import type { Table, TableCell, TableRow } from "./model";
 
 export interface RenderCell {
   cell: TableCell;
+  /** The grid column in which it begins. */
+  column: number;
   colSpan: number;
   rowSpan: number;
 }
@@ -31,26 +33,35 @@ function inferColSpan(grid: number[], col: number, cellWidthTwips: number | unde
   return Math.max(1, n);
 }
 
-export function resolveTableGrid(table: Table): RenderCell[][] {
-  const result: RenderCell[][] = table.rows.map(() => []);
-  const openSpan: (RenderCell | null)[] = []; // per grid column → the restart cell currently spanning down
-
-  table.rows.forEach((row, r) => {
-    let col = 0;
-    for (const cell of row.cells) {
-      const colSpan = cell.props.gridSpan
-        ?? (cell.props.width?.type === "dxa" ? inferColSpan(table.grid, col, cell.props.width.value) : 1);
-      if (cell.props.vMerge === "continue" && openSpan[col]) {
-        openSpan[col]!.rowSpan += 1; // covered by the restart above — extend it, emit nothing
-      } else {
-        const rc: RenderCell = { cell, colSpan, rowSpan: 1 };
-        result[r].push(rc);
-        const isRestart = cell.props.vMerge === "restart";
-        for (let c = col; c < col + colSpan; c++) openSpan[c] = isRestart ? rc : null;
-      }
-      col += colSpan;
-    }
+/** The cells of a row with the grid column in which each begins, and how many it covers. */
+export function columnsOf(table: Table, row: TableRow): { cell: TableCell; column: number; colSpan: number }[] {
+  let next = row.gridBefore ?? 0;
+  return row.cells.map((cell) => {
+    const column = next;
+    const colSpan = Math.max(1, cell.props.gridSpan ?? (cell.props.width?.type === "dxa" ? inferColSpan(table.grid, column, cell.props.width.value) : 1));
+    next += colSpan;
+    return { cell, column, colSpan };
   });
+}
 
+const NONE = { val: "nil", sz: 0, color: "auto" };
+/** Stands for the columns that a row leaves empty before its first cell: HTML has no such thing. */
+const gap = (row: TableRow): TableCell => ({ props: { borders: { top: NONE, bottom: NONE, left: NONE, right: NONE } }, blocks: [], source: row.source });
+
+export function resolveTableGrid(table: Table): RenderCell[][] {
+  const openSpan: (RenderCell | null)[] = []; // per grid column → the restart cell currently spanning down
+  const result = table.rows.map((row) => {
+    const cells: RenderCell[] = row.gridBefore ? [{ cell: gap(row), column: 0, colSpan: row.gridBefore, rowSpan: 1 }] : [];
+    for (const { cell, column, colSpan } of columnsOf(table, row)) {
+      if (cell.props.vMerge === "continue" && openSpan[column]) {
+        openSpan[column]!.rowSpan += 1; // covered by the restart above — extend it, emit nothing
+        continue;
+      }
+      const rc: RenderCell = { cell, column, colSpan, rowSpan: 1 };
+      cells.push(rc);
+      for (let c = column; c < column + colSpan; c++) openSpan[c] = cell.props.vMerge === "restart" ? rc : null;
+    }
+    return cells;
+  });
   return result;
 }

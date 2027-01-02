@@ -6,13 +6,14 @@
 import React, { useEffect, useMemo } from "react";
 import { ensureFontsInjected } from "./fonts";
 import { type DocxPackage, getPartText } from "./opc";
+import { isFloatingOnly, renderText } from "./inlineContent";
 import { parseDocument, type Block, type Paragraph, type Inline, type Table } from "./model";
 import { parseStyles, type StyleSheet } from "./styles";
 import { parseNumbering, type Numbering } from "./numbering";
 import { effectiveRunProps, effectiveParagraphProps, markerRunProps, assignListNumbers } from "./resolve";
 import { runCss, paragraphCss, drawingCss, trackCss } from "./cssMap";
 import { resolveTableGrid } from "./table";
-import { resolveImageDataUrl, relationshipTarget } from "./images";
+import { linkHref, resolveImageDataUrl } from "./images";
 import { ommlToMathML } from "./math";
 import { twipsToPx } from "./units";
 import type { ParagraphProps } from "./props";
@@ -25,26 +26,13 @@ interface Ctx {
   tableStyleId?: string;   // enclosing table style → applies to cell paragraphs/runs (Word cascade)
 }
 
-function renderText(text: string): React.ReactNode[] {
-  // Tabs → a fixed gap; explicit line breaks → <br/>.
-  const out: React.ReactNode[] = [];
-  text.split("\n").forEach((line, li) => {
-    if (li > 0) out.push(<br key={`br${li}`} />);
-    line.split("\t").forEach((seg, si) => {
-      if (si > 0) out.push(<span key={`t${li}-${si}`} style={{ display: "inline-block", width: "0.5in" }} />);
-      if (seg) out.push(<React.Fragment key={`s${li}-${si}`}>{seg}</React.Fragment>);
-    });
-  });
-  return out;
-}
-
 function InlineView({ node, paraPPr, ctx }: { node: Inline; paraPPr: ParagraphProps; ctx: Ctx }): React.ReactElement | null {
   if (node.type === "run") {
     const css = runCss(effectiveRunProps(ctx.sheet, ctx.numbering, paraPPr, node.rPr, ctx.tableStyleId));
-    return <span style={node.track ? { ...css, ...trackCss(node.track.type) } : css}>{renderText(node.text)}</span>;
+    return <span style={{ whiteSpace: "pre-wrap", ...css, ...(node.track ? trackCss(node.track.type) : {}) }}>{renderText(node.text)}</span>;
   }
   if (node.type === "hyperlink") {
-    const href = node.rId ? relationshipTarget(ctx.pkg, node.rId) : node.anchor ? `#${node.anchor}` : undefined;
+    const href = linkHref(ctx.pkg, node);
     return (
       <a href={href} style={{ color: "#0563C1", textDecoration: "underline" }}>
         {node.children.map((c, i) => (
@@ -55,6 +43,7 @@ function InlineView({ node, paraPPr, ctx }: { node: Inline; paraPPr: ParagraphPr
   }
   if (node.type === "footnoteRef") return <sup style={{ color: "#1C5742", fontSize: "0.7em" }}>{node.id}</sup>;
   if (node.type === "math") return <span dangerouslySetInnerHTML={{ __html: ommlToMathML(node.omml) }} />;
+  if (node.type === "raw") return null;
   const src = node.rEmbed ? resolveImageDataUrl(ctx.pkg, node.rEmbed) : undefined;
   if (!src) return null;
   return <img src={src} alt={node.alt ?? ""} style={drawingCss(node.widthEmu, node.heightEmu)} />;
@@ -72,7 +61,7 @@ function ParagraphView({ p, ctx }: { p: Paragraph; ctx: Ctx }): React.ReactEleme
           {marker}
         </span>
       )}
-      {p.children.length > 0 && p.children.every((n) => (n.type === "drawing" && n.anchored) || (n.type === "run" && !(n.text ?? "").trim())) ? (
+      {isFloatingOnly(p) ? (
         // Floating/whitespace-only paragraph → floats + exactly one line (Word's paragraph mark).
         <>
           {p.children.filter((n) => n.type === "drawing").map((n, i) => <InlineView key={i} node={n} paraPPr={p.pPr} ctx={ctx} />)}

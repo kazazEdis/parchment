@@ -92,8 +92,10 @@ export function markerRunProps(
  */
 export function assignListNumbers(model: DocumentModel, numbering: Numbering): Map<Paragraph, string> {
   const result = new Map<Paragraph, string>();
-  const counters = new Map<number, number[]>(); // numId → current value per level
-  const started = new Map<number, Set<number>>(); // numId → levels already begun
+  // Word counts by the list's definition, so two lists made from one definition go on counting together, unless the
+  // second says where it starts (w:startOverride).
+  const counters = new Map<number, (number | undefined)[]>(); // abstractNumId → current value per level
+  const seen = new Set<string>(); // "numId/level" whose start was applied
 
   const visitBlocks = (blocks: Block[]): void => {
     for (const b of blocks) {
@@ -108,22 +110,21 @@ export function assignListNumbers(model: DocumentModel, numbering: Numbering): M
     const level = getLevel(numbering, num.numId, num.level);
     if (!level) return; // references a non-existent list — not numbered
 
-    const arr = counters.get(num.numId) ?? [];
-    const begun = started.get(num.numId) ?? new Set<number>();
+    const def = numbering.nums.get(num.numId)!;
+    const arr = counters.get(def.abstractNumId) ?? [];
+    counters.set(def.abstractNumId, arr);
+    const key = `${num.numId}/${num.level}`;
+    const override = def.overrides.get(num.level);
+    const startsAnew = !seen.has(key) && override?.start !== undefined;
+    seen.add(key);
 
-    if (begun.has(num.level)) arr[num.level] = (arr[num.level] ?? 0) + 1;
-    else {
-      arr[num.level] = level.start;
-      begun.add(num.level);
-    }
-    // Entering a level restarts everything deeper.
+    const last = arr[num.level];
+    arr[num.level] = last === undefined || startsAnew ? level.start : last + 1;
+    // Entering a level restarts everything deeper, unless a level says after which one it does (w:lvlRestart).
     for (let k = num.level + 1; k < arr.length; k++) {
-      arr[k] = 0;
-      begun.delete(k);
+      const after = getLevel(numbering, num.numId, k)?.lvlRestart;
+      if (after === undefined || (after !== 0 && num.level < after)) arr[k] = undefined;
     }
-
-    counters.set(num.numId, arr);
-    started.set(num.numId, begun);
     result.set(p, formatMarker(numbering, num.numId, num.level, arr));
   };
 
