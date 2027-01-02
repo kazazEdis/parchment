@@ -7,7 +7,7 @@ import type { RunProps, ParagraphProps } from "./props";
 import { mergeParagraphProps, parseParagraphProps, parseRunProps } from "./props";
 import { childElements, childNamed } from "./xml";
 import { diffWords } from "./words";
-import { emitParagraphProps, patchParagraph } from "./serialize";
+import { emitParagraphProps, emitRunProps, patchParagraph } from "./serialize";
 
 /** Map every run in the paragraph (descending into hyperlinks), leaving non-runs untouched. */
 export function mapRuns(p: Paragraph, fn: (r: Run) => Run): Paragraph {
@@ -84,7 +84,7 @@ function replaceIn(nodes: Inline[], search: string, replace: string): { nodes: I
     count += inside.count;
     return inside.count ? { ...n, children: inside.nodes } : n;
   }));
-  const inTheWay = line.atoms.filter(({ node }) => !isInvisible(node)).map(({ at }) => at);
+  const inTheWay = line.atoms.filter(({ node }) => !isInvisible(node) && !isEmptyRun(node)).map(({ at }) => at);
   const text = textOfLine(line);
   const found: number[] = [];
   for (let i = text.indexOf(search); i !== -1;) {
@@ -114,7 +114,8 @@ interface Line { cells: CharCell[]; atoms: { at: number; node: Inline }[] }
 
 const clamp = (n: number, lo: number, hi: number): number => Math.max(lo, Math.min(n, hi));
 const isInvisible = (n: Inline): n is RawInline => n.type === "raw";
-const isText = (n: Inline): n is Run => n.type === "run" && !n.placeholder;
+const isText = (n: Inline): n is Run => n.type === "run" && !n.placeholder && n.text !== "";
+const isEmptyRun = (n: Inline): n is Run => n.type === "run" && !n.placeholder && n.text === "";
 const cellsOf = (text: string, like: Omit<CharCell, "ch">): CharCell[] =>
   text.split("").map((ch) => ({ ch, rPr: like.rPr, track: like.track, field: like.field }));
 const textOfLine = ({ cells }: Line): string => cells.map(({ ch }) => ch).join("");
@@ -129,7 +130,7 @@ function flatten(nodes: Inline[]): Line {
 }
 
 /** Can its text be edited? Only if there is nothing but runs, and things that are kept but not shown. */
-export const isEditable = (p: Paragraph): boolean => p.children.every((n) => isText(n) || isInvisible(n));
+export const isEditable = (p: Paragraph): boolean => p.children.every((n) => isText(n) || isEmptyRun(n) || isInvisible(n));
 
 /** The cells of an editable paragraph, else null. */
 const flattenChars = (p: Paragraph): Line | null => (isEditable(p) ? flatten(p.children) : null);
@@ -165,46 +166,99 @@ function splice({ cells, atoms }: Line, s: number, e: number, insert: CharCell[]
   };
 }
 
-/** Takes the two halves of every field and content control around `at` away, so that its content is plain text there: a
- *  half left alone in a paragraph makes a file that Word can't open. */
-function openedAt(line: Line, at: number): Line {
-  const gone = new Set<number>();
+/** The pairs of halves of fields and content controls, as indexes into the atoms. */
+function pairsOf({ atoms }: Line): [open: number, close: number][] {
+  const pairs: [number, number][] = [];
   const open: number[] = [];
-  line.atoms.forEach((a, i) => {
-    if (a.node.type !== "raw") return;
-    if (a.node.edge === "open") open.push(i);
-    else if (a.node.edge === "close") {
-      const from = open.pop();
-      if (from === undefined || line.atoms[from].at >= at || a.at <= at) return;
-      for (let k = from; k <= i; k++) {
-        const inside = line.atoms[k].node;
-        if (k === from || k === i || (inside.type === "raw" && /<w:(fldChar|instrText)\b/.test(inside.xml))) gone.add(k);
-      }
-    }
+  atoms.forEach(({ node }, i) => {
+    if (node.type !== "raw") return;
+    if (node.edge === "open") open.push(i);
+    else if (node.edge === "close" && open.length) pairs.push([open.pop()!, i]);
   });
+  return pairs;
+}
+
+const FIELD_CODE = /<w:(fldChar|instrText|delInstrText)\b/;
+const isCode = (n: Inline): boolean => n.type === "raw" && FIELD_CODE.test(n.xml);
+
+/** The number of atoms that stand before the place `at`: whatever ends there, and nothing from the beginning of a field on. */
+function placeOf(line: Line, at: number): number {
+  let place = line.atoms.findIndex((a) => a.at > at || (a.at === at && isOpen(a)));
+  if (place === -1) place = line.atoms.length;
+  for (const [open, close] of pairsOf(line)) if (line.atoms[open].at < at && line.atoms[close].at === at) place = Math.max(place, close + 1);
+  return place;
+}
+
+/** Takes both halves of the chosen pairs away, and the codes of a field with them, so that their content is plain text. A
+ *  half left alone in a paragraph makes a file that Word can't open. */
+function opened(line: Line, isChosen: (pair: [number, number]) => boolean): Line {
+  const pairs = pairsOf(line);
+  const gone = new Set<number>();
+  for (const [open, close] of pairs.filter(isChosen)) {
+    const isOwn = (i: number): boolean => !pairs.some(([o, c]) => o > open && c < close && o <= i && i <= c);
+    for (let i = open; i <= close; i++) if (i === open || i === close || (isCode(line.atoms[i].node) && isOwn(i))) gone.add(i);
+  }
   return gone.size ? { ...line, atoms: line.atoms.filter((_, i) => !gone.has(i)) } : line;
 }
 
-/** The two halves. Of what stands exactly at the cut, the beginning of a field and all after it go to the second. */
+/** The two halves. */
 function cut(whole: Line, at: number): [Line, Line] {
-  const line = openedAt(whole, at);
-  const here = line.atoms.findIndex((a) => a.at === at && isOpen(a));
-  const isFirst = (a: Line["atoms"][number], i: number): boolean => a.at < at || (a.at === at && (here === -1 || i < here));
+  const around = placeOf(whole, at);
+  const line = opened(whole, ([open, close]) => open < around && around <= close);
+  const place = placeOf(line, at);
   return [
-    { cells: line.cells.slice(0, at), atoms: line.atoms.filter(isFirst) },
-    { cells: line.cells.slice(at), atoms: line.atoms.filter((a, i) => !isFirst(a, i)).map((a) => ({ ...a, at: a.at - at })) },
+    { cells: line.cells.slice(0, at), atoms: line.atoms.slice(0, place) },
+    { cells: line.cells.slice(at), atoms: line.atoms.slice(place).map((a) => ({ ...a, at: a.at - at })) },
   ];
 }
 
-/** The content of a paragraph in three parts: before, in and after the characters [start, end). Null if it isn't editable. */
-export function partsOf(p: Paragraph, start: number, end: number): [Inline[], Inline[], Inline[]] | null {
+const clampRange = (line: Line, start: number, end: number): [number, number] => {
+  const e = clamp(end, 0, line.cells.length);
+  return [clamp(start, 0, e), e];
+};
+
+/** Put marks that stand for no text (of a comment, a bookmark) at both ends of [start, end). Null if it isn't editable. */
+export function markRange(p: Paragraph, start: number, end: number, before: Inline[], after: Inline[]): Paragraph | null {
   const line = flattenChars(p);
   if (!line) return null;
-  const e = clamp(end, 0, line.cells.length);
-  const s = clamp(start, 0, e);
-  const [head, after] = cut(line, e);
-  const [before, inside] = cut(head, s);
-  return [toInlines(before), toInlines(inside), toInlines(after)];
+  const [s, e] = clampRange(line, start, end);
+  const [first, last] = [placeOf(line, s), placeOf(line, e)];
+  const at = (pos: number, nodes: Inline[]): Line["atoms"] => nodes.map((node) => ({ at: pos, node }));
+  const atoms = [...line.atoms.slice(0, first), ...at(s, before), ...line.atoms.slice(first, last), ...at(e, after), ...line.atoms.slice(last)];
+  return { ...p, children: toInlines({ ...line, atoms }) };
+}
+
+/** Put the content of [start, end) into one element. A field or control that the range has only a part of becomes text;
+ *  one around the whole range stays around it. Null if it isn't editable. */
+export function wrapRange(p: Paragraph, start: number, end: number, wrap: (content: Inline[]) => Inline): Paragraph | null {
+  const whole = flattenChars(p);
+  if (!whole) return null;
+  const [s, e] = clampRange(whole, start, end);
+  const places = (line: Line): [number, number] => {
+    let last = placeOf(line, e);
+    let first = placeOf(line, s);
+    // What began before the range and ends with it is around it.
+    for (const [open, close] of pairsOf(line)) if (open < first && line.atoms[close].at === e) last = Math.min(last, Math.max(first, close));
+    // What begins here and ends after the range is around it.
+    for (const [open, close] of pairsOf(line).sort(([a], [b]) => a - b)) {
+      if (open !== first || line.atoms[open].at !== s || close < last) continue;
+      first++;
+      while (isCode(line.atoms[open].node) && first < last && isCode(line.atoms[first].node) && !isOpen(line.atoms[first])) first++;
+    }
+    return [first, last];
+  };
+  const [from, to] = places(whole);
+  const line = opened(whole, ([open, close]) => (open < from && from <= close) !== (open < to && to <= close));
+  const [first, last] = places(line);
+  const inside = toInlines({ cells: line.cells.slice(s, e), atoms: line.atoms.slice(first, last).map((a) => ({ ...a, at: a.at - s })) });
+  return {
+    ...p,
+    children: [
+      ...toInlines({ cells: line.cells.slice(0, s), atoms: line.atoms.slice(0, first) }),
+      wrap(inside),
+      ...toInlines({ cells: line.cells.slice(e), atoms: line.atoms.slice(last).map((a) => ({ ...a, at: a.at - e })) }),
+    ],
+  };
 }
 
 /**
@@ -212,44 +266,83 @@ export function partsOf(p: Paragraph, start: number, end: number): [Inline[], In
  * back into its place. With `meta`, the difference is recorded as tracked changes. The same paragraph comes back if
  * nothing changed.
  */
-export function withTypedRuns(p: Paragraph, typed: Run[], meta?: Omit<TrackChange, "type">): Paragraph {
+export const withTypedRuns = (p: Paragraph, typed: Run[], meta?: Omit<TrackChange, "type">): Paragraph => recorded(p, typed, meta).paragraph;
+
+/** As withTypedRuns, with where the characters [start, end) of `typed` are now: a recorded deletion stays in the text. */
+export function recorded(p: Paragraph, typed: Run[], meta?: Omit<TrackChange, "type">): { paragraph: Paragraph; rangeOf: (start: number, end: number) => [number, number] } {
   const old = flattenChars(p);
-  if (!old) return p;
   const next = flatten(typed).cells;
   const text = next.map(({ ch }) => ch).join("");
-  if (text === textOfLine(old) && next.every((c, i) => c.rPr === old.cells[i].rPr && c.track === old.cells[i].track)) return p;
+  if (!old || (text === textOfLine(old) && next.every((c, i) => c.rPr === old.cells[i].rPr && c.track === old.cells[i].track))) {
+    return { paragraph: p, rangeOf: (start, end) => [start, end] };
+  }
   const ins: TrackChange | undefined = meta && { type: "ins", ...meta };
   const del: TrackChange | undefined = meta && { type: "del", ...meta };
+  // A person's own proposal is simply gone again when they delete it; that of another stays, as proposed and deleted.
+  const struck = new Map<TrackChange | undefined, TrackChange>();
+  const isOwn = (c: CharCell): boolean => c.track?.type === "ins" && c.track.author === meta?.author;
+  const strike = (c: CharCell): CharCell => {
+    if (c.track?.type === "del") return c;
+    if (!struck.has(c.track)) struck.set(c.track, c.track ? { ...del!, within: c.track } : del!);
+    return { ...c, track: struck.get(c.track) };
+  };
+  const places: number[] = []; // of each character in `next`
   let line = old;
   let at = 0; // in `line`
-  let from = 0; // in `next`
   let was = 0; // in `old`
   for (const part of diffWords(textOfLine(old), text)) {
+    const from = places.length;
     if (part.type === "same") {
-      const now = next.slice(from, from + part.length);
-      line = { ...line, cells: [...line.cells.slice(0, at), ...now.map((c, k) => ({ ...c, track: old.cells[was + k].track, field: old.cells[was + k].field })), ...line.cells.slice(at + part.length)] };
-      at += part.length; from += part.length; was += part.length;
+      const now = next.slice(from, from + part.length).map((c, k) => ({ ...c, track: old.cells[was + k].track, field: old.cells[was + k].field }));
+      line = { ...line, cells: line.cells.slice(0, at).concat(now, line.cells.slice(at + part.length)) };
+      for (let k = 0; k < part.length; k++) places.push(at++);
+      was += part.length;
       continue;
     }
-    // What was only proposed as new is simply gone again when it is deleted.
-    const keep = del ? old.cells.slice(was, was + part.removed).filter((c) => c.track?.type !== "ins").map((c) => (c.track ? c : { ...c, track: del })) : [];
     const fresh = next.slice(from, from + part.added).map((c) => ({ ...c, field: undefined, track: ins ?? (c.track?.type === "del" ? undefined : c.track) }));
-    line = splice(line, at, at + part.removed, [...keep, ...fresh]);
-    at += keep.length + fresh.length; from += part.added; was += part.removed;
+    let end = at + part.removed;
+    if (!del || line.cells.slice(at, end).every(isOwn)) line = splice(line, at, end, fresh);
+    else {
+      // Struck where it stands, so that a field or bookmark around it stays around it. The new text follows the last of it.
+      for (let k = end - 1; k >= at; k--) if (isOwn(line.cells[k])) { line = splice(line, k, k + 1, []); end--; }
+      const kept = line.cells.slice(at, end).map(strike);
+      line = { ...line, cells: line.cells.slice(0, at).concat(kept, line.cells.slice(end)) };
+      line = splice(line, end - 1, end, [kept[kept.length - 1], ...fresh]);
+      at = end;
+    }
+    for (let k = 0; k < part.added; k++) places.push(at++);
+    was += part.removed;
   }
   const children = toInlines(line);
   // A paragraph without text keeps the look for what is typed next in its mark, as Word does.
   const emptied = old.cells.length > 0 && line.cells.length === 0;
-  return { ...p, children, ...(emptied ? { pPr: { ...p.pPr, markRunProps: lookOf(old.cells[0].rPr) } } : {}) };
+  const total = line.cells.length;
+  return {
+    paragraph: { ...p, children, ...(emptied ? { pPr: { ...p.pPr, markRunProps: markLike(p.pPr.markRunProps, old.cells[0].rPr) } } : {}) },
+    rangeOf: (start, end) => (start < end ? [places[start] ?? total, (places[end - 1] ?? total - 1) + 1] : Array(2).fill(start > 0 ? (places[start - 1] ?? total - 1) + 1 : 0) as [number, number]),
+  };
+}
+
+const MARK_RECORDS = ["w:ins", "w:del", "w:moveFrom", "w:moveTo", "w:rPrChange"];
+
+/** The properties of a paragraph mark that looks like this text. The record of its own changes stays. */
+function markLike(mark: RunProps | undefined, rPr: RunProps): RunProps {
+  const look = lookOf(rPr);
+  const records = childElements(mark?.raw ?? "").filter((el) => MARK_RECORDS.includes(el.name));
+  if (!records.length) return look;
+  const xml = (el: { outerStart: number; outerEnd: number }): string => mark!.raw!.slice(el.outerStart, el.outerEnd);
+  const isLast = (name: string): boolean => name === "w:rPrChange";
+  const own = look.raw ?? innerOf(emitRunProps(look));
+  return parseRunProps(records.filter((el) => !isLast(el.name)).map(xml).join("") + own + records.filter((el) => isLast(el.name)).map(xml).join(""));
 }
 
 /** A look without the record of its changes. */
-const lookOf = (rPr: RunProps): RunProps => (rPr.raw ? { ...rPr, raw: without(rPr.raw, ["w:ins", "w:del", "w:moveFrom", "w:moveTo", "w:rPrChange"]) } : rPr);
+const lookOf = (rPr: RunProps): RunProps => (rPr.raw ? { ...rPr, raw: without(rPr.raw, MARK_RECORDS) } : rPr);
 
 /** How text typed at `offset` looks: like the text before it, else after it, else as the paragraph's mark says. */
 export function lookAt(p: Paragraph, offset: number): RunProps {
   const { cells } = flatten(p.children);
-  return lookOf((cells[offset - 1] ?? cells[offset])?.rPr ?? p.pPr.markRunProps ?? {});
+  return lookOf((cells[offset - 1] ?? cells[offset] ?? p.children.find(isEmptyRun))?.rPr ?? p.pPr.markRunProps ?? {});
 }
 
 /** The plain text length of a paragraph's own runs (for clamping selection offsets). */
@@ -355,14 +448,14 @@ export function splitParagraph(p: Paragraph, offset: number): [Paragraph, Paragr
 export function mergeParagraphs(a: Paragraph, b: Paragraph): Paragraph {
   const section = childNamed(b.pPr.raw ?? "", "w:sectPr");
   if (!section) return { ...a, children: [...a.children, ...b.children] };
-  const raw = a.pPr.raw ?? emitInner(a.pPr);
+  const raw = a.pPr.raw ?? innerOf(emitParagraphProps(a.pPr));
   const change = childNamed(raw, "w:pPrChange");
   const at = change ? change.outerStart : raw.length;
   const withSection = without(raw.slice(0, at), ["w:sectPr"]) + b.pPr.raw!.slice(section.outerStart, section.outerEnd) + raw.slice(at);
   return { ...a, pPr: { ...a.pPr, raw: withSection }, children: [...a.children, ...b.children] };
 }
 
-const emitInner = (pPr: ParagraphProps): string => emitParagraphProps(pPr).replace(/^<w:pPr>|<\/w:pPr>$/g, "");
+const innerOf = (xml: string): string => xml.replace(/^<w:[rp]Pr>|<\/w:[rp]Pr>$/g, "");
 
 /** Indent/outdent: change a list paragraph's level, or a normal paragraph's left indent, by `delta`. */
 export function setListLevel(p: Paragraph, delta: number): Paragraph {
@@ -405,7 +498,8 @@ function settledRaw(raw: string, accept: boolean, record: string, keep: string[]
   const inner = raw.slice(change.innerStart, change.innerEnd);
   const old = childElements(inner)[0];
   const stays = childElements(raw).filter((el) => keep.includes(el.name)).map((el) => raw.slice(el.outerStart, el.outerEnd)).join("");
-  return (old ? inner.slice(old.innerStart, old.innerEnd) : "") + stays;
+  const was = old ? inner.slice(old.innerStart, old.innerEnd) : "";
+  return record === "w:rPrChange" ? stays + was : was + stays; // what a mark keeps stands first, what a paragraph keeps last
 }
 function settledRun(rPr: RunProps, accept: boolean): RunProps {
   if (!rPr.raw) return rPr;
@@ -435,8 +529,9 @@ export function hasChanges(p: Paragraph): boolean {
 
 function settled(p: Paragraph, accept: boolean): Paragraph {
   const drop = accept ? "del" : "ins";
+  const isGone = (t?: TrackChange): boolean => t !== undefined && (t.type === drop || isGone(t.within));
   const children = mapFilterInlines(p.children, (n) => {
-    if (trackOf(n)?.type === drop) return null;
+    if (isGone(trackOf(n))) return null;
     const plain = trackOf(n) ? untrack(n) : n;
     return plain.type === "run" ? { ...plain, rPr: settledRun(plain.rPr, accept) } : plain;
   });

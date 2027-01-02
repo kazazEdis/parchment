@@ -236,6 +236,12 @@ export function childMap(xml: string): Map<string, ElementSpan> {
 export const childNamed = (xml: string, name: string, from = 0, to: number = xml.length): ElementSpan | undefined =>
   childElements(xml, from, to).find((el) => el.name === name);
 
+/** Add `content` at the end of an element, also of an empty one (`<a/>`). */
+export function appendInside(xml: string, el: ElementSpan, content: string): string {
+  if (!el.selfClosing) return xml.slice(0, el.innerEnd) + content + xml.slice(el.innerEnd);
+  return `${xml.slice(0, el.outerStart)}${el.openTag.replace(/\s*\/>$/, ">")}${content}</${el.name}>${xml.slice(el.outerEnd)}`;
+}
+
 /** Replace the element at `span` with `replacement`, leaving every other byte untouched. */
 export function replaceSpan(xml: string, span: ElementSpan, replacement: string): string {
   return xml.slice(0, span.outerStart) + replacement + xml.slice(span.outerEnd);

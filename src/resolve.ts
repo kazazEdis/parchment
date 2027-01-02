@@ -115,7 +115,7 @@ export function assignListNumbers(model: DocumentModel, numbering: Numbering): M
     counters.set(def.abstractNumId, arr);
     const key = `${num.numId}/${num.level}`;
     const override = def.overrides.get(num.level);
-    const startsAnew = !seen.has(key) && (override?.start !== undefined || override?.lvl !== undefined);
+    const startsAnew = !seen.has(key) && override?.start !== undefined;
     seen.add(key);
 
     const last = arr[num.level];

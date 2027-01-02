@@ -5,31 +5,20 @@
 import { childElements, childNamed, type ElementSpan } from "./xml";
 import type { Block, Paragraph, Table, TableCell, TableRow, SourceSpan } from "./model";
 import { lookAt } from "./edit";
+import { columnsOf } from "./table";
 import { emitParagraphProps, patchAll } from "./serialize";
 
 const clamp = (n: number, lo: number, hi: number): number => Math.max(lo, Math.min(n, hi));
 
 type Edit = { span: SourceSpan; xml: string };
 const at = (pos: number, xml: string): Edit => ({ span: { start: pos, end: pos }, xml });
-const spanOf = (cell: TableCell): number => Math.max(1, cell.props.gridSpan ?? 1);
-
-/** The cells of a row with the grid column in which each begins. */
-function withColumns(row: TableRow): { cell: TableCell; column: number }[] {
-  let column = 0;
-  return row.cells.map((cell) => {
-    const here = { cell, column };
-    column += spanOf(cell);
-    return here;
-  });
-}
-
 /** The innermost table that holds the paragraph, with its row and grid column there. */
 export function findTableContext(body: Block[], paragraph: Paragraph): { table: Table; rowIndex: number; columnIndex: number } | null {
   const holds = ({ source }: { source: SourceSpan }): boolean => source.start <= paragraph.source.start && paragraph.source.end <= source.end;
   for (const b of body) {
     if (b.type !== "table" || !holds(b)) continue;
     const rowIndex = b.rows.findIndex(holds);
-    const found = b.rows[rowIndex] && withColumns(b.rows[rowIndex]).find(({ cell }) => holds(cell));
+    const found = b.rows[rowIndex] && columnsOf(b, b.rows[rowIndex]).find(({ cell }) => holds(cell));
     if (!found) return null;
     return findTableContext(found.cell.blocks, paragraph) ?? { table: b, rowIndex, columnIndex: found.column };
   }
@@ -60,11 +49,11 @@ export function insertRowAfter(documentXml: string, table: Table, rowIndex: numb
   if (!table.rows.length) return documentXml;
   const idx = clamp(rowIndex, 0, table.rows.length - 1);
   const row = table.rows[idx];
-  const below = new Set(table.rows[idx + 1] ? withColumns(table.rows[idx + 1]).filter(({ cell }) => cell.props.vMerge === "continue").map(({ column }) => column) : []);
+  const below = new Set(table.rows[idx + 1] ? columnsOf(table, table.rows[idx + 1]).filter(({ cell }) => cell.props.vMerge === "continue").map(({ column }) => column) : []);
   const rowXml = documentXml.slice(row.source.start, row.source.end);
   const el = childElements(rowXml)[0];
   const props = ["w:tblPrEx", "w:trPr"].map((name) => childNamed(rowXml, name, el.innerStart, el.innerEnd)).map((p) => (p ? rowXml.slice(p.outerStart, p.outerEnd) : "")).join("");
-  const cells = withColumns(row).map(({ cell, column }) => blankCell(cell, documentXml.slice(cell.source.start, cell.source.end), below.has(column)));
+  const cells = columnsOf(table, row).map(({ cell, column }) => blankCell(cell, documentXml.slice(cell.source.start, cell.source.end), below.has(column)));
   return patchAll(documentXml, [at(row.source.end, `<w:tr>${props}${cells.join("")}</w:tr>`)]);
 }
 
@@ -73,8 +62,8 @@ export function deleteRow(documentXml: string, table: Table, rowIndex: number): 
   if (table.rows.length <= 1) return documentXml;
   const idx = clamp(rowIndex, 0, table.rows.length - 1);
   const edits: Edit[] = [{ span: table.rows[idx].source, xml: "" }];
-  const began = new Set(withColumns(table.rows[idx]).filter(({ cell }) => cell.props.vMerge === "restart").map(({ column }) => column));
-  for (const { cell, column } of table.rows[idx + 1] ? withColumns(table.rows[idx + 1]) : []) {
+  const began = new Set(columnsOf(table, table.rows[idx]).filter(({ cell }) => cell.props.vMerge === "restart").map(({ column }) => column));
+  for (const { cell, column } of table.rows[idx + 1] ? columnsOf(table, table.rows[idx + 1]) : []) {
     if (cell.props.vMerge === "continue" && began.has(column)) {
       edits.push({ span: cell.source, xml: withCellProp(documentXml.slice(cell.source.start, cell.source.end), "w:vMerge", `<w:vMerge w:val="restart"/>`) });
     }
@@ -97,18 +86,31 @@ export function appendColumn(documentXml: string, table: Table): string {
   return patchAll(documentXml, edits);
 }
 
+/** The row leaves one column less empty at its start. */
+function fewerBefore(documentXml: string, row: TableRow): Edit[] {
+  const el = childElements(documentXml, row.source.start, row.source.end)[0];
+  const trPr = childNamed(documentXml, "w:trPr", el.innerStart, el.innerEnd);
+  const left = (row.gridBefore ?? 0) - 1;
+  return childElements(documentXml, trPr?.innerStart, trPr?.innerEnd).flatMap(({ name, outerStart, outerEnd }): Edit[] => {
+    if (name !== "w:gridBefore" && (left || name !== "w:wBefore")) return [];
+    return [{ span: { start: outerStart, end: outerEnd }, xml: left ? `<w:gridBefore w:val="${left}"/>` : "" }];
+  });
+}
+
 /** Delete grid column `colIndex`: its gridCol + the matching w:tc on each row. A cell over several columns gets narrower. */
 export function deleteColumn(documentXml: string, table: Table, colIndex: number): string {
   if (table.grid.length <= 1) return documentXml;
   const idx = clamp(colIndex, 0, table.grid.length - 1);
   const edits: Edit[] = [];
   for (const row of table.rows) {
-    const found = withColumns(row).find(({ cell, column }) => column <= idx && idx < column + spanOf(cell));
+    const found = columnsOf(table, row).find(({ column, colSpan }) => column <= idx && idx < column + colSpan);
+    if (idx < (row.gridBefore ?? 0)) edits.push(...fewerBefore(documentXml, row));
     if (!found) continue;
     const { cell } = found;
-    const span = spanOf(cell);
+    const span = found.colSpan;
     if (span > 1) {
-      let xml = withCellProp(documentXml.slice(cell.source.start, cell.source.end), "w:gridSpan", span > 2 ? `<w:gridSpan w:val="${span - 1}"/>` : "");
+      let xml = documentXml.slice(cell.source.start, cell.source.end);
+      if (cell.props.gridSpan) xml = withCellProp(xml, "w:gridSpan", span > 2 ? `<w:gridSpan w:val="${span - 1}"/>` : "");
       if (cell.props.width?.type === "dxa") xml = withCellProp(xml, "w:tcW", `<w:tcW w:w="${Math.max(0, cell.props.width.value - table.grid[idx])}" w:type="dxa"/>`);
       edits.push({ span: cell.source, xml });
     } else edits.push({ span: row.cells.length > 1 ? cell.source : row.source, xml: "" }); // a row without cells can't be

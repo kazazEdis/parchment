@@ -136,12 +136,14 @@ function tracked(xml: string, t?: TrackChange): string {
     ` w:id="${escapeXmlAttr(t.id ?? "0")}"` +
     (t.author !== undefined ? ` w:author="${escapeXmlAttr(t.author)}"` : "") +
     (t.date !== undefined ? ` w:date="${escapeXmlAttr(t.date)}"` : "");
-  return `<${tag}${attrs}>${xml}</${tag}>`;
+  return tracked(`<${tag}${attrs}>${xml}</${tag}>`, t.within);
 }
+
+const isDeleted = (t?: TrackChange): boolean => t !== undefined && (t.type === "del" || isDeleted(t.within));
 
 export function emitRun(r: Run): string {
   if (r.placeholder) return "";
-  return tracked(`<w:r>${emitRunProps(r.rPr)}${emitRunContent(r.text, r.track?.type === "del")}</w:r>`, r.track);
+  return tracked(`<w:r>${emitRunProps(r.rPr)}${emitRunContent(r.text, isDeleted(r.track))}</w:r>`, r.track);
 }
 
 export function emitInline(n: Inline): string {
@@ -155,7 +157,7 @@ export function emitInline(n: Inline): string {
     return `${open}${n.children.map(emitInline).join("")}</w:hyperlink>`;
   }
   if (n.type === "footnoteRef") return tracked(n.xml ?? `<w:r><w:footnoteReference w:id="${escapeXmlAttr(n.id)}"/></w:r>`, n.track);
-  if (n.type === "math") return n.omml; // kept verbatim
+  if (n.type === "math") return tracked(n.omml, n.track); // kept verbatim
   return tracked(n.xml ?? "", n.track); // a drawing that wasn't read from a file can't be written
 }
 

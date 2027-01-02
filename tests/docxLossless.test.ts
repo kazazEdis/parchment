@@ -1,9 +1,10 @@
 // An edited paragraph keeps everything that the edit was not about.
 import { describe, expect, it } from "vitest";
-import { acceptChanges, formatRange, isEditable, mergeParagraphs, rejectChanges, replaceInParagraph, setAlignment, splitParagraph, spliceRunRange, withTypedRuns } from "../src/edit";
+import { acceptChanges, formatRange, isEditable, lookAt, recorded, mergeParagraphs, rejectChanges, replaceInParagraph, setAlignment, splitParagraph, spliceRunRange, withTypedRuns } from "../src/edit";
 import { redlineParagraph } from "../src/diff";
 import { wrapHyperlink } from "../src/linkEdit";
 import { wrapCommentRange, wrapParagraphComment } from "../src/comments";
+import { insertBookmark } from "../src/bookmarks";
 import { parseDocument, paragraphText, type Paragraph, type Run } from "../src/model";
 import { emitParagraph } from "../src/serialize";
 
@@ -30,6 +31,7 @@ describe("what isn't edited is written as it was read", () => {
     ["a symbol and breaks", `<w:r><w:sym w:font="Wingdings" w:char="F0FC"/></w:r><w:r><w:br w:type="page"/></w:r><w:r><w:noBreakHyphen/></w:r>`],
     ["a page number without a value", field("PAGE", "")],
     ["a link with a tooltip", `<w:hyperlink r:id="rId3" w:tooltip="x" w:history="1">${t("a")}</w:hyperlink>`],
+    ["an empty run", t("", "<w:b/>")],
     ["a deleted picture", `<w:del w:id="3" w:author="A">${DRAWING}</w:del>`],
   ])("%s", (_, inner) => expect(emitParagraph(para(inner))).toBe(`<w:p>${inner}</w:p>`));
 
@@ -67,6 +69,9 @@ describe("typing", () => {
   it("keeps it when all text is deleted, and the look for the next text", () => {
     const empty = withTypedRuns(para(t("a", "<w:b/>") + PICT), []);
     expect(emitParagraph(empty)).toBe(`<w:p><w:pPr><w:rPr><w:b/></w:rPr></w:pPr>${PICT}</w:p>`);
+  });
+  it("looks like the empty run that it is typed into", () => {
+    expect(lookAt(para(t("", "<w:b/>")), 0).bold).toBe(true);
   });
   it("text before a field stays outside it, a new value inside", () => {
     const f = para(t("No ") + field("REF x", t("5")));
@@ -147,4 +152,63 @@ describe("links and comments", () => {
     expect(parseDocument(wrapParagraphComment(empty, parseDocument(empty).body[0] as Paragraph, "0")).body).toHaveLength(1);
     expect(wrapParagraphComment(empty, parseDocument(empty).body[0] as Paragraph, "0")).toContain("commentReference");
   });
+});
+
+describe("fields and controls stay whole", () => {
+  const sdt = (inner: string): string => `<w:sdt><w:sdtPr/><w:sdtContent>${inner}</w:sdtContent></w:sdt>`;
+  const PAGE = field("PAGE", t("1"));
+  const edit = (inner: string, change: (xml: string, p: Paragraph) => string): string => {
+    const out = change(body(`<w:p>${inner}</w:p>`), para(inner));
+    return out.slice(body("").indexOf("</w:body>") + 5, out.lastIndexOf("</w:p>"));
+  };
+
+  it("when the cut is where an empty field ends a control", () => {
+    const index = `${fld("begin")}<w:r><w:instrText>XE "T"</w:instrText></w:r>${fld("end")}`;
+    expect(splitParagraph(para(sdt(t("Text") + index)), 4).map(emitParagraph)).toEqual([`<w:p>${sdt(t("Text") + index)}</w:p>`, "<w:p></w:p>"]);
+  });
+  it("only what the cut goes through becomes text", () => {
+    expect(splitParagraph(para(sdt(t("P ") + PAGE + t(" abcd"))), 5).map(emitParagraph)).toEqual([`<w:p>${t("P ")}${PAGE}${t(" a")}</w:p>`, `<w:p>${t("bcd")}</w:p>`]);
+  });
+  it("around a comment, a bookmark and a link", () => {
+    const inner = sdt(t("one two"));
+    expect(edit(inner, (xml, p) => insertBookmark(xml, p, 0, 3, "7", "b"))).toContain(`${t("one")}<w:bookmarkEnd w:id="7"/>${t(" two")}</w:sdtContent>`);
+    expect(edit(inner, (xml, p) => wrapCommentRange(xml, p, 4, 7, "7"))).toContain("</w:sdtContent></w:sdt>");
+    for (const [s, e] of [[0, 3], [2, 5], [4, 7]]) expect(edit(inner, (xml, p) => wrapHyperlink(xml, p, s, e, "rId1"))).toMatch(/^<w:sdt>.*<w:sdtContent>.*<w:hyperlink.*<\/w:hyperlink>.*<\/w:sdtContent><\/w:sdt>$/);
+    expect(edit(t("a") + field("REF x", t("bc")), (xml, p) => wrapHyperlink(xml, p, 1, 2, "rId1"))).toMatch(/begin.*separate.*<w:hyperlink.*>b<.*<\/w:hyperlink>.*>c<.*end/);
+    expect(edit(t("a") + sdt(t("bc")), (xml, p) => wrapHyperlink(xml, p, 0, 2, "rId1"))).toBe(`<w:hyperlink r:id="rId1">${t("a")}${t("b")}</w:hyperlink>${t("c")}`);
+  });
+  it("when a deletion is recorded and rejected", () => {
+    const inner = t("See ") + field("REF x", t("5")) + t(" now");
+    for (const left of ["", "See "]) expect(emitParagraph(rejectChanges(redlineParagraph(para(inner), left, { author: "You" })))).toBe(`<w:p>${inner}</w:p>`);
+    expect(emitParagraph(acceptChanges(redlineParagraph(para(inner), "See 67 now", { author: "You" })))).toBe(`<w:p>${inner.replace(">5<", ">67<")}</w:p>`);
+  });
+});
+
+describe("more about tracked changes", () => {
+  it("a place on the page is found again in the text with the deletions", () => {
+    const { paragraph, rangeOf } = recorded(para(t("old text here")), [{ type: "run", rPr: {}, text: "text here" }], { author: "You" });
+    const [s, e] = rangeOf(0, 4);
+    expect(paragraphText(paragraph).slice(s, e)).toBe("text");
+  });
+  it("one's own proposal goes when deleted, another's stays as proposed and deleted", () => {
+    const ins = (author: string): string => `<w:ins w:id="1" w:author="${author}">${t("new")}</w:ins>`;
+    expect(emitParagraph(redlineParagraph(para(t("a ") + ins("You")), "a ", { author: "You" }))).toBe(`<w:p>${t("a ")}</w:p>`);
+    const other = redlineParagraph(para(t("a ") + ins("Ana")), "a ", { author: "You" });
+    expect(emitParagraph(other)).toMatch(/<w:ins [^>]*Ana[^>]*><w:del [^>]*You[^>]*>.*<w:delText[^>]*>new/);
+    expect(emitParagraph(rejectChanges(other))).toBe(`<w:p>${t("a ")}</w:p>`);
+    const again = parseDocument(body(emitParagraph(other))).body[0] as Paragraph;
+    expect(emitParagraph(again)).toBe(emitParagraph(other));
+  });
+  it("cover formulas, and keep the record of a new paragraph first in its mark", () => {
+    const math = `<m:oMath><m:r><m:t>x</m:t></m:r></m:oMath>`;
+    expect(emitParagraph(acceptChanges(para(`<w:del w:id="1">${math}</w:del>`)))).toBe("<w:p></w:p>");
+    const p = para(`<w:pPr><w:rPr><w:ins w:id="1"/><w:b/><w:rPrChange w:id="2"><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr></w:pPr>${t("a", "<w:u/>")}`);
+    expect(emitParagraph(rejectChanges(p))).toContain(`<w:rPr><w:ins w:id="1"/><w:i/></w:rPr></w:pPr>`);
+    expect(emitParagraph(withTypedRuns(p, []))).toContain(`<w:pPr><w:rPr><w:ins w:id="1"/><w:u/><w:rPrChange`);
+  });
+});
+
+it("a break beside a floating picture stays one", () => {
+  const inner = `<w:r><w:br w:type="textWrapping" w:clear="all"/></w:r>${t("a")}`;
+  expect(emitParagraph(setAlignment(para(inner), "left"))).toContain(inner);
 });

@@ -3,9 +3,9 @@
 // module parses the comment definitions and locates the commented text in the body — enough to
 // render a comments panel + highlight the ranges. (Threading/people live in commentsExtended.xml /
 // people.xml; authoring + the 4-file write linkage is the next step.)
-import { findElement, findElements, getAttr, unescapeXml, escapeXmlAttr, escapeXmlText } from "./xml";
+import { appendInside, findElement, findElements, getAttr, unescapeXml, escapeXmlAttr, escapeXmlText } from "./xml";
 import type { Inline, Paragraph } from "./model";
-import { partsOf } from "./edit";
+import { markRange } from "./edit";
 import { patchParagraph } from "./serialize";
 
 export interface CommentDef {
@@ -58,7 +58,7 @@ export function addComment(commentsXml: string | undefined, def: CommentDef): st
   if (!commentsXml || !root) {
     return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:comments ${W_NS}>${commentXml}</w:comments>`;
   }
-  return commentsXml.slice(0, root.innerEnd) + commentXml + commentsXml.slice(root.innerEnd);
+  return appendInside(commentsXml, root, commentXml);
 }
 
 const marks = (id: string): [start: Inline, end: Inline, reference: Inline] => {
@@ -84,10 +84,9 @@ export function wrapParagraphComment(documentXml: string, paragraph: Paragraph, 
  * for one with links or pictures, or for an empty range.
  */
 export function wrapCommentRange(documentXml: string, paragraph: Paragraph, start: number, end: number, id: string): string {
-  const parts = start < end ? partsOf(paragraph, start, end) : null;
-  if (!parts) return wrapParagraphComment(documentXml, paragraph, id);
   const [open, ...close] = marks(id);
-  return patchParagraph(documentXml, { ...paragraph, children: [...parts[0], open, ...parts[1], ...close, ...parts[2]] });
+  const marked = start < end ? markRange(paragraph, start, end, [open], close) : null;
+  return marked ? patchParagraph(documentXml, marked) : wrapParagraphComment(documentXml, paragraph, id);
 }
 
 /** For each comment id, the body text it annotates (between w:commentRangeStart/End). */

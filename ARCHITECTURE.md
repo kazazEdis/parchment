@@ -212,6 +212,10 @@ Centralise these conversions once. Most "it looks slightly wrong" bugs are a uni
   `document.xml` string, leave everything else byte-identical. New parts (a new image) append; the
   `[Content_Types].xml` and `*.rels` get minimal additions. `DocxPart.dirty` already flags what to
   rewrite. **Test:** open→save with no edits must produce a near-identical zip (only timestamps).
+- **What the model doesn't carry** in an edited paragraph is kept beside it as raw XML: `RunProps.raw` and
+  `ParagraphProps.raw` (only a changed property element is written anew), and `RawInline` for bookmarks, comment
+  anchors, field codes, symbols and older pictures. A field or content control is two halves around its content, and an
+  edit never leaves one half alone (`edit.ts`). Typing that brings no change writes nothing.
 
 ### 3.10 Images & DrawingML (`w:drawing`)
 - Inline (`wp:inline`) vs floating/anchored (`wp:anchor`, with wrap + position). Size in **EMU**

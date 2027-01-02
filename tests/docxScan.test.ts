@@ -4,6 +4,7 @@ import JSZip from "jszip";
 import { describe, expect, it } from "vitest";
 import { getPartText } from "../src/opc";
 import { addCommentToParagraph, openDocx } from "../src/doc";
+import { addComment } from "../src/comments";
 import { insertImage } from "../src/imageInsert";
 import { linkHref } from "../src/images";
 import { renderText, endsWithPageBreak, isFloatingOnly } from "../src/inlineContent";
@@ -49,6 +50,10 @@ describe("new parts of the package", () => {
     expect(getPartText(doc.pkg, "word/_rels/document.xml.rels")!.match(/comments\.xml/g)).toHaveLength(1);
     expect(getPartText(doc.pkg, "[Content_Types].xml")!.match(/PartName="\/word\/comments\.xml"/g)).toHaveLength(1);
     expect(doc.commentsXml.match(/<w:comment /g)).toHaveLength(2);
+  });
+  it("an empty part is filled, not followed by a second root", () => {
+    const def = { id: "0", text: "a" };
+    expect(addComment(`<w:comments xmlns:w="w"/>`, def)).toMatch(/^<w:comments xmlns:w="w"><w:comment .*<\/w:comment><\/w:comments>$/);
   });
   it("a new picture has a number of its own", async () => {
     const { pkg } = await made(`<w:p><w:r><w:drawing><wp:inline><wp:docPr id="7" name="a"/></wp:inline></w:drawing></w:r></w:p>`);

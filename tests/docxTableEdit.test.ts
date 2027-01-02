@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { parseDocument, paragraphText, type Table, type Paragraph as P } from "../src/model";
+import { resolveTableGrid } from "../src/table";
 import { insertRowAfter, deleteRow, appendColumn, deleteColumn, findTableContext } from "../src/tableEdit";
 
 const DOC =
@@ -88,6 +89,16 @@ describe("tableEdit: merged cells and tables in cells", () => {
     expect(table(appendColumn(xml, body[0] as Table)).rows[0].cells).toHaveLength(4);
     const controlled = make([`<w:sdt><w:sdtContent>${cell("a")}</w:sdtContent></w:sdt>`, cell("b"), cell("c")]);
     expect(texts(controlled)).toEqual([["a", "b", "c"]]);
+  });
+  it("counts the columns that a row leaves empty", () => {
+    const xml = make([cell("A1"), cell("B1"), cell("C1")], [`<w:trPr><w:gridBefore w:val="1"/><w:wBefore w:w="100"/></w:trPr>`, cell("B2"), cell("C2")]);
+    const { body } = parseDocument(xml);
+    expect(findTableContext(body, (body[0] as Table).rows[1].cells[0].blocks[0] as P)).toMatchObject({ columnIndex: 1 });
+    expect(resolveTableGrid(body[0] as Table)[1].map(({ column, colSpan, cell: c }) => [column, colSpan, c.blocks.length])).toEqual([[0, 1, 0], [1, 1, 1], [2, 1, 1]]);
+    expect(texts(deleteColumn(xml, body[0] as Table, 1))).toEqual([["A1", "C1"], ["C2"]]);
+    const first = deleteColumn(xml, body[0] as Table, 0);
+    expect(texts(first)).toEqual([["B1", "C1"], ["B2", "C2"]]);
+    expect(first).not.toMatch(/gridBefore|wBefore/);
   });
   it("shows black as a fill", () => {
     expect(table(make([cell("a", `<w:shd w:val="clear" w:fill="000000"/>`)])).rows[0].cells[0].props.shd).toBe("000000");

@@ -23,6 +23,8 @@ export interface TrackChange {
   id?: string;
   author?: string;
   date?: string;
+  /** The change around this one: text that one person proposed and another deleted. */
+  within?: TrackChange;
 }
 
 export interface Run {
@@ -85,6 +87,7 @@ export interface FootnoteRef {
 export interface MathInline {
   type: "math";
   omml: string;
+  track?: TrackChange;
 }
 
 /**
@@ -139,6 +142,8 @@ export interface TableCell {
 export interface TableRow {
   cells: TableCell[];
   isHeader: boolean;
+  /** Grid columns left empty before the first cell (w:gridBefore). */
+  gridBefore?: number;
   source: SourceSpan;
 }
 
@@ -247,7 +252,7 @@ function parseInlines(xml: string, from: number, to: number, track?: TrackChange
       });
     } else if (ln === "ins" || ln === "del") {
       // Tracked change: tag the contained runs with the revision metadata.
-      for (const c of parseInlines(xml, el.innerStart, el.innerEnd, trackOf(el, ln))) out.push(c);
+      for (const c of parseInlines(xml, el.innerStart, el.innerEnd, { ...trackOf(el, ln), ...(track ? { within: track } : {}) })) out.push(c);
     } else if (!el.selfClosing && (ln === "smartTag" || ln === "sdt" || ln === "fldSimple")) {
       // Unwrap wrappers + simple fields → their runs render as content, between the wrapper's two halves. A simple
       // PAGE/NUMPAGES field tags its result runs so the paginated view substitutes live numbers.
@@ -260,7 +265,7 @@ function parseInlines(xml: string, from: number, to: number, track?: TrackChange
       for (const c of kids) out.push(c);
       raw(content.innerEnd, el.outerEnd, "close");
     } else if (ln === "oMath") {
-      out.push({ type: "math", omml: xml.slice(el.outerStart, el.outerEnd) });
+      out.push({ type: "math", omml: xml.slice(el.outerStart, el.outerEnd), ...(track ? { track } : {}) });
     } else if (!NOT_KEPT.has(ln)) raw(el.outerStart, el.outerEnd);
   }
   return out;
@@ -275,6 +280,7 @@ function parseRunInto(xml: string, el: ElementSpan, out: Inline[], field: FieldS
   const rPrXml = rPrEl ? xml.slice(rPrEl.outerStart, rPrEl.outerEnd) : "";
   const tracked = track ? { track } : {};
   const runWith = (c: ElementSpan): string => `<w:r>${rPrXml}${xml.slice(c.outerStart, c.outerEnd)}</w:r>`;
+  const before = out.length;
   let buf = "";
   const flush = (): void => {
     const kind = field.inResult && field.instr ? fieldKind(field.instr) : undefined;
@@ -288,6 +294,7 @@ function parseRunInto(xml: string, el: ElementSpan, out: Inline[], field: FieldS
   for (const c of childElements(xml, el.innerStart, el.innerEnd)) {
     const ln = localName(c.name);
     if (ln === "t" || ln === "delText") buf += unescapeXml(inner(xml, c)); // delText: deleted run's text
+    else if (ln === "br" && getAttr(c.openTag, "w:clear")) raw(c); // beside a floating picture
     else if (ln === "br") buf += BREAKS[getAttr(c.openTag, "w:type") ?? ""] ?? "\n";
     else if (CHARACTERS[ln]) buf += CHARACTERS[ln];
     else if (ln === "drawing") { flush(); out.push({ ...parseDrawing(xml, c), xml: runWith(c), ...tracked }); }
@@ -314,6 +321,8 @@ function parseRunInto(xml: string, el: ElementSpan, out: Inline[], field: FieldS
     } else if (ln !== "rPr" && ln !== "lastRenderedPageBreak") raw(c);
   }
   flush();
+  // An empty run says how text typed there is to look.
+  if (out.length === before && rPrEl) out.push({ type: "run", rPr, text: "", ...tracked });
 }
 
 // a:srcRect l/t/r/b are ST_Percentage (100000 = 100%) cropped off each edge. Returns fractions, or
@@ -435,7 +444,9 @@ function parseRow(xml: string, el: ElementSpan): TableRow {
   for (const tc of unwrapped(xml, el.innerStart, el.innerEnd)) {
     if (localName(tc.name) === "tc") cells.push(parseCell(xml, tc));
   }
-  return { cells, isHeader, source: { start: el.outerStart, end: el.outerEnd } };
+  const gb = trPr && findElement(xml, "w:gridBefore", { from: trPr.innerStart, to: trPr.innerEnd });
+  const gridBefore = gb ? parseMeasure(getAttr(gb.openTag, "w:val")) : 0;
+  return { cells, isHeader, ...(gridBefore ? { gridBefore } : {}), source: { start: el.outerStart, end: el.outerEnd } };
 }
 
 function parseCell(xml: string, el: ElementSpan): TableCell {

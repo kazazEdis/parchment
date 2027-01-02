@@ -131,7 +131,6 @@ function renderBlock(b: Block, ctx: Ctx, key: number): React.ReactElement {
       )}
       <tbody>
         {grid.map((cells, ri) => {
-          let col = 0;   // running grid column so first/last-column edges resolve to the table's outer border
           // w:keepNext on a row's paragraph → keep this row on the same page as the next (Word "keep with
           // next"). Tagged here; the paginator merges the tagged row with its successor into one atomic
           // range so a section header never gets orphaned at the foot of a page.
@@ -139,10 +138,9 @@ function renderBlock(b: Block, ctx: Ctx, key: number): React.ReactElement {
           return (
             <tr key={ri} data-keep-next={keepNext ? "1" : undefined}>{cells.map((rc, ci) => {
               const cbd = rc.cell.props.borders;   // cell w:tcBorders override the table border per side
-              const firstCol = col === 0;
-              const lastCol = col + rc.colSpan >= totalCols;
-              const borders = cellBorderStyle(tb, cbd, { firstRow: ri === 0, lastRow: ri === lastRow, firstCol, lastCol });
-              col += rc.colSpan;
+              const firstCol = rc.column === 0;
+              const lastCol = rc.column + rc.colSpan >= totalCols;
+              const borders = cellBorderStyle(tb, cbd, { firstRow: ri === 0, lastRow: ri + rc.rowSpan - 1 >= lastRow, firstCol, lastCol });
               return (
                 <td key={ci} colSpan={rc.colSpan > 1 ? rc.colSpan : undefined} rowSpan={rc.rowSpan > 1 ? rc.rowSpan : undefined}
                   style={{ ...borders, background: rc.cell.props.shd ? `#${rc.cell.props.shd}` : undefined, padding: cellPadding(b.cellMargins, rc.cell.props.margins), verticalAlign: rc.cell.props.vAlign === "center" ? "middle" : (rc.cell.props.vAlign ?? "top") }}>
